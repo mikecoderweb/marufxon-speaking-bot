@@ -250,14 +250,10 @@ def is_super(user: User | None) -> bool:
     return bool(user) and user.id in super_ids()
 
 
-def channel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Kanalga o'tish", url=channel_link())]])
-
 
 HELP_USER = (
     "📖 <b>Qo'llanma</b>\n\n"
     "• /start - ro'yxatdan o'tish (ismingizni kiritasiz)\n"
-    "• /ism - ismni o'zgartirish\n"
     "• /help - yordam\n\n"
     "🎙 Speaking e'lon qilinganda /start bosib ismingizni kiriting - ismingiz tasodifiy tanlov qopchasiga tushadi."
 )
@@ -287,14 +283,15 @@ async def cmd_id(m: Message):
     await m.answer(f"👤 Sizning ID: <code>{m.from_user.id}</code>\n💬 Chat ID: <code>{m.chat.id}</code>")
 
 
+DONE_TEXT = "🎉 <b>Tabriklaymiz, {name}!</b>\nSiz ro'yxatga olindingiz.\n\n🎙 Speaking mock test kanalda bo'lib o'tadi."
 PENDING_NAME: set[int] = set()  # ism kiritishi kutilayotgan foydalanuvchilar
 
 
-def name_prompt(change: bool = False) -> str:
-    head = "✏️ Yangi ismingizni yozib yuboring." if change else (
-        "📝 <b>Ro'yxatdan o'tish uchun ism va familiyangizni yozib yuboring.</b>"
+def name_prompt() -> str:
+    return (
+        "📝 <b>Ro'yxatdan o'tish uchun ism va familiyangizni yozing.</b>\n"
+        "Masalan: <i>Aziz Karimov</i>"
     )
-    return head + "\nMasalan: <i>Aziz Karimov</i>\n\nIsmingiz tasodifiy tanlov qopchasiga tashlanadi 🎲"
 
 
 async def start_flow(m: Message) -> str:
@@ -306,11 +303,11 @@ async def start_flow(m: Message) -> str:
     if not s:
         return (
             f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n"
-            "Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda shu yerga qaytib /start bosing 📢"
+            "Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda qaytib /start bosing."
         )
     row = activity_row(s["id"], u.id)
     if row and row["display_name"]:
-        return f"✅ Siz ro'yxatdasiz: <b>{html.escape(row['display_name'])}</b>\n\nIsmni o'zgartirish: /ism"
+        return DONE_TEXT.format(name=html.escape(row["display_name"]))
     PENDING_NAME.add(u.id)
     return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
@@ -323,17 +320,6 @@ async def cmd_start(m: Message):
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
 async def cmd_info(m: Message):
     await m.answer(await start_flow(m))
-
-
-@router.message(Command("ism"), F.chat.type == ChatType.PRIVATE)
-async def cmd_name(m: Message):
-    if is_admin(m.from_user):
-        return
-    if not active_session():
-        await m.answer("Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda /start bosing 📢")
-        return
-    PENDING_NAME.add(m.from_user.id)
-    await m.answer(name_prompt(change=True))
 
 
 @router.message(
@@ -349,15 +335,11 @@ async def got_name(m: Message):
     PENDING_NAME.discard(uid)
     s = active_session()
     if not s:
-        await m.answer("Ro'yxat hozir yopilgan. Yangi speaking e'lon qilinganda /start bosing 📢")
+        await m.answer("Ro'yxat hozir yopilgan. Yangi speaking e'lon qilinganda /start bosing.")
         return
     record_activity(s["id"], m.from_user, "bot")
     set_display_name(s["id"], uid, name)
-    await m.answer(
-        f"✅ <b>{html.escape(name)}</b>, siz ro'yxatga olindingiz!\n"
-        "🎲 Ismingiz tasodifiy tanlov qopchasiga tashlandi. Tanlov boshlanishini kuting.\n\n"
-        "Ismni o'zgartirish: /ism"
-    )
+    await m.answer(DONE_TEXT.format(name=html.escape(name)))
 
 
 @router.message(Command("help", "qollanma"))
@@ -369,7 +351,6 @@ USER_CMDS = [
     BotCommand(command="start", description="🚀 botni ishga tushirish"),
     BotCommand(command="qollanma", description="👀 qo'llanmani o'qish"),
     BotCommand(command="info_passer", description="🔰 ishtirokchi bo'lish"),
-    BotCommand(command="ism", description="✏️ ismni o'zgartirish"),
     BotCommand(command="help", description="🫴 yordam"),
 ]
 ADMIN_CMDS = USER_CMDS + [
@@ -658,12 +639,12 @@ async def private_any(m: Message):
     upsert_user(m.from_user)
     if not s:
         await m.answer(
-            "Hozir speaking boshlanmagan. Boshlanganda kanalda e'lon qilinadi 📢"
+            "Hozir speaking boshlanmagan. Boshlanganda /start bosib ro'yxatdan o'ting."
         )
         return
     row = activity_row(s["id"], m.from_user.id)
     if row and row["display_name"]:
-        await m.answer(f"✅ Siz ro'yxatdasiz: <b>{html.escape(row['display_name'])}</b>\nIsmni o'zgartirish: /ism")
+        await m.answer(DONE_TEXT.format(name=html.escape(row["display_name"])))
         return
     PENDING_NAME.add(m.from_user.id)
     await m.answer(name_prompt())
