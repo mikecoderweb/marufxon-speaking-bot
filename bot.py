@@ -1,0 +1,687 @@
+"""Marufxon Speaking random bot.
+
+Ro'yxatga olish, kanal posti va izohlar orasidan tasodifiy ishtirokchi tanlash.
+
+Qanday ishlaydi:
+  * /start         - foydalanuvchi ism-familiyasi bilan ro'yxatga olinadi, kanal linki beriladi.
+  * /boshlash      - (admin) yangi raund ochadi va kanalga post tashlaydi.
+                     Shu vaqtdan boshlab botga yozgan yoki kanal posti ostiga
+                     izoh yozganlar raund ishtirokchisi hisoblanadi.
+  * /randomadmin   - (admin) faqat shu raunddagi ishtirokchilardan birini tanlaydi.
+                     Bir raundda bir kishi takror chiqmaydi (hamma chiqib bo'lsa, aylana qaytadan boshlanadi).
+  * /royxat        - (admin) raund ishtirokchilari.
+  * /toxtatish     - (admin) raundni yopadi.
+"""
+import asyncio
+import html
+import logging
+import os
+import random
+import sqlite3
+import time
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatType, ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    User,
+)
+from aiogram.types import CallbackQuery, FSInputFile
+from dotenv import load_dotenv
+
+POST_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "post.jpg")
+
+load_dotenv()
+log = logging.getLogger("speakup")
+rng = random.SystemRandom()
+
+# Telegram'ning xizmat akkauntlari: kanal postining avto-nusxasi va anonim admin
+SERVICE_IDS = {777000, 1087968824}
+
+# ---------------------------------------------------------------- sozlamalar
+
+
+def super_ids() -> set[int]:
+    """Superadminlar (.env dagi ADMIN_IDS). Adminlarni tayinlay oladi."""
+    raw = os.getenv("ADMIN_IDS", "")
+    return {int(x) for x in raw.replace(" ", "").split(",") if x.strip().lstrip("-").isdigit()}
+
+
+def admin_ids() -> set[int]:
+    """Superadminlar + /addadmin bilan tayinlangan adminlar."""
+    try:
+        rows = db.execute("SELECT user_id FROM admins").fetchall()
+    except Exception:  # noqa: BLE001  (baza hali ochilmagan bo'lishi mumkin)
+        rows = []
+    return super_ids() | {r["user_id"] for r in rows}
+
+
+def channel_link() -> str:
+    return os.getenv("CHANNEL_LINK", "https://t.me/Marufxon_Speaking")
+
+
+STATE: dict = {"discussion_id": None, "bot_username": ""}
+
+# ------------------------------------------------------------ ma'lumotlar bazasi
+
+try:  # Postgres (Neon) uchun; lokal SQLite'da shart emas
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover
+    psycopg = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+    user_id {INT} PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    username TEXT,
+    registered_at {INT} NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+    id {PK},
+    started_at {INT} NOT NULL,
+    ended_at {INT},
+    post_id {INT});
+CREATE TABLE IF NOT EXISTS activity(
+    session_id {INT} NOT NULL,
+    user_id {INT} NOT NULL,
+    source TEXT NOT NULL,
+    ts {INT} NOT NULL,
+    PRIMARY KEY(session_id, user_id));
+CREATE TABLE IF NOT EXISTS admins(
+    user_id {INT} PRIMARY KEY,
+    added_by {INT},
+    added_at {INT} NOT NULL);
+CREATE TABLE IF NOT EXISTS picks(
+    id {PK},
+    session_id {INT} NOT NULL,
+    user_id {INT} NOT NULL,
+    ts {INT} NOT NULL);
+"""
+
+
+class Database:
+    """Bitta interfeys: DATABASE_URL bo'lsa Postgres (Neon), bo'lmasa SQLite fayl."""
+
+    def __init__(self, url: str | None, path: str):
+        self.pg = bool(url)
+        self.url, self.path = url, path
+        self.conn = None
+        self._connect()
+        kinds = {"PK": "BIGSERIAL PRIMARY KEY", "INT": "BIGINT"} if self.pg else {"PK": "INTEGER PRIMARY KEY AUTOINCREMENT", "INT": "INTEGER"}
+        for stmt in SCHEMA.format(**kinds).split(";"):
+            if stmt.strip():
+                self.execute(stmt)
+        self.commit()
+
+    def _connect(self) -> None:
+        if self.pg:
+            if psycopg is None:
+                raise SystemExit("DATABASE_URL berilgan, lekin psycopg o'rnatilmagan (pip install 'psycopg[binary]').")
+            self.conn = psycopg.connect(self.url, row_factory=dict_row, autocommit=True, connect_timeout=15)
+        else:
+            self.conn = sqlite3.connect(self.path, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+
+    def execute(self, sql: str, params: tuple = ()):
+        if self.pg:
+            sql = sql.replace("?", "%s")
+        try:
+            return self.conn.execute(sql, params)
+        except Exception as e:  # noqa: BLE001
+            # Neon bo'sh turganda ulanishni uzadi: bir marta qayta ulanib urinamiz
+            if self.pg and isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)):
+                log.warning("Baza ulanishi uzilgan, qayta ulanyapman: %s", e)
+                self._connect()
+                return self.conn.execute(sql, params)
+            raise
+
+    def commit(self) -> None:
+        if not self.pg:
+            self.conn.commit()
+
+
+db: Database
+
+
+def init_db(path: str | None = None) -> None:
+    global db
+    url = None if path else os.getenv("DATABASE_URL")
+    db = Database(url, path or os.getenv("DB_PATH", "speakup.db"))
+
+
+def upsert_user(u: User) -> None:
+    db.execute(
+        """INSERT INTO users(user_id, full_name, username, registered_at) VALUES(?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET full_name=excluded.full_name, username=excluded.username""",
+        (u.id, u.full_name, u.username, int(time.time())),
+    )
+    db.commit()
+
+
+def active_session():
+    return db.execute("SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def start_session(post_id: int | None) -> int:
+    now = int(time.time())
+    db.execute("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (now,))
+    row = db.execute("INSERT INTO sessions(started_at, post_id) VALUES(?,?) RETURNING id", (now, post_id)).fetchone()
+    db.commit()
+    return row["id"]
+
+
+def end_session() -> bool:
+    cur = db.execute("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (int(time.time()),))
+    db.commit()
+    return cur.rowcount > 0
+
+
+def record_activity(session_id: int, user: User, source: str) -> bool:
+    """Ishtirokchini raundga qo'shadi. Yangi qo'shilgan bo'lsa True."""
+    upsert_user(user)
+    cur = db.execute(
+        "INSERT INTO activity(session_id, user_id, source, ts) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+        (session_id, user.id, source, int(time.time())),
+    )
+    db.commit()
+    return cur.rowcount > 0
+
+
+def participants(session_id: int):
+    return db.execute(
+        """SELECT u.user_id, u.full_name, u.username, a.source,
+                  EXISTS(SELECT 1 FROM picks p WHERE p.session_id=a.session_id AND p.user_id=a.user_id) AS picked
+           FROM activity a JOIN users u ON u.user_id=a.user_id
+           WHERE a.session_id=? ORDER BY a.ts""",
+        (session_id,),
+    ).fetchall()
+
+
+def pick_random(session_id: int, exclude: set[int]):
+    """(tanlangan qator, qolganlar soni, aylana yangilandimi, jami) qaytaradi."""
+    people = [p for p in participants(session_id) if p["user_id"] not in exclude]
+    if not people:
+        return None, 0, False, 0
+    fresh = [p for p in people if not p["picked"]]
+    reset = False
+    if not fresh:
+        db.execute("DELETE FROM picks WHERE session_id=?", (session_id,))
+        fresh, reset = people, True
+    chosen = rng.choice(fresh)
+    db.execute(
+        "INSERT INTO picks(session_id, user_id, ts) VALUES(?,?,?)",
+        (session_id, chosen["user_id"], int(time.time())),
+    )
+    db.commit()
+    return chosen, len(fresh) - 1, reset, len(people)
+
+
+# ------------------------------------------------------------------ yordamchilar
+
+
+def mention(user_id: int, name: str) -> str:
+    return f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
+
+
+def is_admin(user: User | None) -> bool:
+    return bool(user) and user.id in admin_ids()
+
+
+def is_super(user: User | None) -> bool:
+    return bool(user) and user.id in super_ids()
+
+
+def channel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Kanalga o'tish", url=channel_link())]])
+
+
+HELP_USER = (
+    "📖 <b>Qo'llanma</b>\n\n"
+    "• /start - ro'yxatdan o'tish va kanal linki\n"
+    "• /info_passer - ma'lumotlaringizni yangilash\n"
+    "• /help - yordam\n\n"
+    "🎙 Speaking boshlanganda kanaldagi post ostiga izoh yozing yoki shu botga yozing - "
+    "shunda siz tasodifiy tanlovda ishtirok etasiz."
+)
+HELP_ADMIN = (
+    "\n\n🛠 <b>Admin buyruqlari</b>\n"
+    "• /boshlash - kun va soatni tugmalardan tanlab, kanalga rasmli post tashlash (yoki darrov: /boshlash bugun, 20:20)\n"
+    "• /randomadmin - raund ishtirokchilaridan birini tanlash\n"
+    "• /royxat - raund ishtirokchilari\n"
+    "• /toxtatish - raundni yopish\n"
+    "• /admins - adminlar ro'yxati\n"
+    "• /id - ID'ingiz va chat ID"
+)
+HELP_SUPER = (
+    "\n\n👑 <b>Superadmin</b>\n"
+    "• /addadmin ID yoki @username - admin tayinlash (yoki odam xabariga javob qilib)\n"
+    "• /deladmin ID yoki @username - adminlikdan olish"
+)
+
+
+# ---------------------------------------------------------------------- handlerlar
+
+router = Router()
+
+
+@router.message(Command("id"))
+async def cmd_id(m: Message):
+    await m.answer(f"👤 Sizning ID: <code>{m.from_user.id}</code>\n💬 Chat ID: <code>{m.chat.id}</code>")
+
+
+async def register(m: Message) -> str:
+    upsert_user(m.from_user)
+    text = (
+        f"✅ <b>{html.escape(m.from_user.full_name)}</b>, siz ro'yxatga olindingiz!\n\n"
+        f"📢 Kanalimiz: {channel_link()}\n"
+        "Speaking shu kanalda o'tadi. Boshlanganda post ostiga izoh yozing yoki shu botga yozing."
+    )
+    s = active_session()
+    if s and not is_admin(m.from_user):
+        record_activity(s["id"], m.from_user, "bot")
+        text += "\n\n🎙 Hozir speaking boshlangan - siz ishtirokchilar ro'yxatidasiz."
+    return text
+
+
+@router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+async def cmd_start(m: Message):
+    await m.answer(await register(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+
+
+@router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
+async def cmd_info(m: Message):
+    await m.answer(await register(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+
+
+@router.message(Command("help", "qollanma"))
+async def cmd_help(m: Message):
+    await m.answer(HELP_USER + (HELP_ADMIN if is_admin(m.from_user) else "") + (HELP_SUPER if is_super(m.from_user) else ""))
+
+
+USER_CMDS = [
+    BotCommand(command="start", description="🚀 botni ishga tushirish"),
+    BotCommand(command="qollanma", description="👀 qo'llanmani o'qish"),
+    BotCommand(command="info_passer", description="🔰 ishtirokchi bo'lish"),
+    BotCommand(command="help", description="🫴 yordam"),
+]
+ADMIN_CMDS = USER_CMDS + [
+    BotCommand(command="boshlash", description="▶️ yangi raund + kanalga post"),
+    BotCommand(command="randomadmin", description="🎰 tasodifiy ishtirokchi"),
+    BotCommand(command="royxat", description="👥 raund ishtirokchilari"),
+    BotCommand(command="toxtatish", description="⏹ raundni yopish"),
+    BotCommand(command="admins", description="🛡 adminlar ro'yxati"),
+]
+SUPER_CMDS = ADMIN_CMDS + [
+    BotCommand(command="addadmin", description="➕ admin tayinlash"),
+    BotCommand(command="deladmin", description="➖ adminni olib tashlash"),
+]
+
+
+async def apply_commands(bot: Bot, uid: int, admin: bool, superadmin: bool = False) -> bool:
+    """Foydalanuvchining buyruqlar menyusini yangilaydi. Bot bilan chat ochilmagan bo'lsa False."""
+    try:
+        scope = BotCommandScopeChat(chat_id=uid)
+        if admin:
+            await bot.set_my_commands(SUPER_CMDS if superadmin else ADMIN_CMDS, scope=scope)
+        else:
+            await bot.delete_my_commands(scope=scope)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def user_label(uid: int) -> str:
+    row = db.execute("SELECT full_name, username FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not row:
+        return f"<code>{uid}</code>"
+    extra = f" @{row['username']}" if row["username"] else ""
+    return f"{mention(uid, row['full_name'])}{extra} (<code>{uid}</code>)"
+
+
+def resolve_target(m: Message) -> int | None:
+    """Admin buyrug'idagi odamni topadi: javob (reply), ID yoki @username."""
+    r = m.reply_to_message
+    if r and r.from_user and not r.from_user.is_bot:
+        upsert_user(r.from_user)
+        return r.from_user.id
+    arg = (m.text or "").partition(" ")[2].strip().split(" ")[0]
+    if arg.lstrip("-").isdigit():
+        return int(arg)
+    if arg.startswith("@") and len(arg) > 1:
+        row = db.execute("SELECT user_id FROM users WHERE lower(username)=?", (arg[1:].lower(),)).fetchone()
+        return row["user_id"] if row else None
+    return None
+
+
+ADMIN_USAGE = (
+    "Kimni tanlash kerak:\n"
+    "• <code>/{cmd} 123456789</code> (Telegram ID)\n"
+    "• <code>/{cmd} @username</code> (u botga /start bosgan bo'lsa)\n"
+    "• yoki uning xabariga <b>javob</b> qilib <code>/{cmd}</code> yozing\n\n"
+    "ID'ni odam botga <code>/id</code> yozsa bilib oladi."
+)
+
+
+@router.message(Command("addadmin"))
+async def cmd_addadmin(m: Message, bot: Bot):
+    if not is_super(m.from_user):
+        return
+    uid = resolve_target(m)
+    if uid is None:
+        await m.answer(ADMIN_USAGE.format(cmd="addadmin"))
+        return
+    if uid in super_ids():
+        await m.answer("Bu odam allaqachon superadmin.")
+        return
+    if uid in admin_ids():
+        await m.answer(f"{user_label(uid)} allaqachon admin.")
+        return
+    db.execute("INSERT INTO admins(user_id, added_by, added_at) VALUES(?,?,?)", (uid, m.from_user.id, int(time.time())))
+    db.commit()
+    reached = await apply_commands(bot, uid, True)
+    if reached:
+        try:
+            await bot.send_message(uid, "🛡 Siz botda <b>admin</b> etib tayinlandingiz.\nBuyruqlar: /help")
+        except Exception:  # noqa: BLE001
+            reached = False
+    text = f"✅ {user_label(uid)} admin qilindi."
+    if not reached:
+        text += "\nℹ️ U hali botga /start bosmagan, shuning uchun xabar bormadi. /start bossa, admin buyruqlari ishlaydi."
+    await m.answer(text)
+
+
+@router.message(Command("deladmin"))
+async def cmd_deladmin(m: Message, bot: Bot):
+    if not is_super(m.from_user):
+        return
+    uid = resolve_target(m)
+    if uid is None:
+        await m.answer(ADMIN_USAGE.format(cmd="deladmin"))
+        return
+    if uid in super_ids():
+        await m.answer("Superadminni olib tashlab bo'lmaydi.")
+        return
+    cur = db.execute("DELETE FROM admins WHERE user_id=?", (uid,))
+    db.commit()
+    if not cur.rowcount:
+        await m.answer(f"{user_label(uid)} admin emas ekan.")
+        return
+    await apply_commands(bot, uid, False)
+    await m.answer(f"➖ {user_label(uid)} adminlikdan olindi.")
+
+
+@router.message(Command("admins"))
+async def cmd_admins(m: Message):
+    if not is_admin(m.from_user):
+        return
+    sup = sorted(super_ids())
+    adm = sorted(admin_ids() - set(sup))
+    text = "👑 <b>Superadmin</b>\n" + "\n".join(f"• {user_label(i)}" for i in sup)
+    text += "\n\n🛡 <b>Adminlar</b>\n" + ("\n".join(f"• {user_label(i)}" for i in adm) if adm else "Hozircha yo'q")
+    await m.answer(text)
+
+
+DEFAULT_WHEN = "ertaga, 20:20"
+TIMES = ["14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "19:30", "20:00", "20:30", "21:00", "21:30", "22:00"]
+PENDING_TEXT: set[int] = set()  # vaqtni qo'lda yozishi kutilayotgan adminlar
+CHOSEN: dict[int, str] = {}     # admin tanlagan vaqt (tasdiqlashgacha)
+
+
+def post_body(when: str) -> str:
+    return (
+        "📢 <b>Speaking Mock Test</b>\n\n"
+        f"🗓 {html.escape(when)}\n\n"
+        "🎯 Ishtirokchilar randomly tanlanadi\n\n"
+        "✍️ Ro‘yxatdan o‘tish: ismingiz va hozirgi speaking darajangizni izohda yozing."
+    )
+
+
+def kb(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows]
+    )
+
+
+DAY_KB = kb([[("📅 Bugun", "d:bugun"), ("📅 Ertaga", "d:ertaga")], [("✍️ Boshqa kun/vaqt yozaman", "x")], [("❌ Bekor", "no")]])
+
+
+def time_kb(day: str) -> InlineKeyboardMarkup:
+    rows = [[(t, f"t:{day}:{t}") for t in TIMES[i : i + 4]] for i in range(0, len(TIMES), 4)]
+    rows.append([("✍️ Boshqa soat yozaman", "x"), ("⬅️ Orqaga", "back")])
+    return kb(rows)
+
+
+async def do_begin(bot: Bot, m: Message, when: str) -> None:
+    """Yangi raund ochadi va kanalga rasmli post tashlaydi."""
+    post_id, note = None, ""
+    channel = os.getenv("CHANNEL_ID")
+    if channel:
+        try:
+            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when))
+            post_id = sent.message_id
+            note = "📣 Kanalga post tashlandi."
+        except Exception as e:  # noqa: BLE001
+            note = f"⚠️ Kanalga post tashlab bo'lmadi: {e}\nBot kanalda admin ekanini tekshiring."
+    else:
+        note = "ℹ️ CHANNEL_ID berilmagan, post tashlanmadi."
+    start_session(post_id)
+    warn = ""
+    if not STATE["discussion_id"]:
+        warn = "\n⚠️ Kanalning muhokama guruhi topilmadi - izohlar hisobga olinmaydi, faqat botga yozganlar."
+    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}\nEndi yozganlar ro'yxatga tushadi.{warn}")
+
+
+@router.message(Command("boshlash"))
+async def cmd_begin(m: Message, bot: Bot):
+    if not is_admin(m.from_user):
+        return
+    when = (m.text or "").partition(" ")[2].strip()
+    if when:  # /boshlash bugun, 20:20  - darrov
+        await do_begin(bot, m, when)
+        return
+    PENDING_TEXT.discard(m.from_user.id)
+    await m.answer("🗓 Speaking qaysi kuni bo'ladi?", reply_markup=DAY_KB)
+
+
+async def ask_confirm(msg: Message, admin_id: int, when: str, edit: bool) -> None:
+    CHOSEN[admin_id] = when
+    text = f"👀 <b>Kanalga shu post tashlanadi:</b>\n\n{post_body(when)}\n\nTasdiqlaysizmi?"
+    markup = kb([[("✅ Kanalga tashlash", "ok"), ("❌ Bekor", "no")], [("⬅️ Vaqtni o'zgartirish", "back")]])
+    if edit:
+        await msg.edit_text(text, reply_markup=markup)
+    else:
+        await msg.answer(text, reply_markup=markup)
+
+
+@router.callback_query()
+async def on_button(cb: CallbackQuery, bot: Bot):
+    if not is_admin(cb.from_user) or not cb.message:
+        await cb.answer("Faqat admin uchun", show_alert=True)
+        return
+    uid, data = cb.from_user.id, cb.data or ""
+    if data == "no":
+        PENDING_TEXT.discard(uid)
+        CHOSEN.pop(uid, None)
+        await cb.message.edit_text("Bekor qilindi.")
+    elif data == "back":
+        PENDING_TEXT.discard(uid)
+        await cb.message.edit_text("🗓 Speaking qaysi kuni bo'ladi?", reply_markup=DAY_KB)
+    elif data.startswith("d:"):
+        day = data[2:]
+        await cb.message.edit_text(f"⏰ Soat nechada? ({day})", reply_markup=time_kb(day))
+    elif data.startswith("t:"):
+        _, day, hh, mm = data.split(":")
+        await ask_confirm(cb.message, uid, f"{day}, {hh}:{mm}", edit=True)
+    elif data == "x":
+        PENDING_TEXT.add(uid)
+        await cb.message.edit_text(
+            "✍️ Vaqtni yozib yuboring. Masalan:\n<code>bugun, 20:20</code>\n<code>25-dekabr, 19:00</code>"
+        )
+    elif data == "ok":
+        when = CHOSEN.pop(uid, None)
+        if not when:
+            await cb.message.edit_text("Vaqt topilmadi, /boshlash ni qayta bosing.")
+        else:
+            await cb.message.edit_reply_markup(reply_markup=None)
+            await do_begin(bot, cb.message, when)
+    await cb.answer()
+
+
+@router.message(F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"), F.func(lambda m: m.from_user and m.from_user.id in PENDING_TEXT))
+async def custom_when(m: Message):
+    PENDING_TEXT.discard(m.from_user.id)
+    await ask_confirm(m, m.from_user.id, m.text.strip()[:100], edit=False)
+
+
+@router.message(Command("randomadmin"))
+async def cmd_random(m: Message):
+    if not is_admin(m.from_user):
+        return
+    s = active_session()
+    if not s:
+        await m.answer("Faol raund yo'q. Avval /boshlash buyrug'ini bering.")
+        return
+    chosen, left, reset, total = pick_random(s["id"], admin_ids())
+    if not chosen:
+        await m.answer("Hozircha hech kim yozmadi - tanlash uchun ishtirokchi yo'q.")
+        return
+    text = f"🎰 <b>Tanlangan ishtirokchi:</b> {mention(chosen['user_id'], chosen['full_name'])}"
+    if chosen["username"]:
+        text += f" (@{chosen['username']})"
+    text += f"\n\n👥 Ro'yxatda: {total} · tanlanmaganlar: {left}"
+    if reset:
+        text += "\n🔄 Hamma tanlab bo'lindi, aylana qaytadan boshlandi."
+    await m.answer(text)
+
+
+@router.message(Command("royxat"))
+async def cmd_list(m: Message):
+    if not is_admin(m.from_user):
+        return
+    s = active_session()
+    if not s:
+        await m.answer("Faol raund yo'q.")
+        return
+    rows = [p for p in participants(s["id"]) if p["user_id"] not in admin_ids()]
+    if not rows:
+        await m.answer("Hozircha hech kim yozmadi.")
+        return
+    lines = [
+        f"{i}. {'✅' if p['picked'] else '▫️'} {html.escape(p['full_name'])} "
+        f"{'💬' if p['source'] == 'comment' else '🤖'}"
+        for i, p in enumerate(rows, 1)
+    ]
+    await m.answer(f"👥 <b>Raund ishtirokchilari ({len(rows)})</b>\n✅ tanlangan · 💬 izoh · 🤖 bot\n\n" + "\n".join(lines))
+
+
+@router.message(Command("toxtatish"))
+async def cmd_stop(m: Message):
+    if not is_admin(m.from_user):
+        return
+    await m.answer("⏹ Raund yopildi." if end_session() else "Faol raund yo'q.")
+
+
+# ---- faol raundda yozganlarni hisobga olish (buyruqlardan keyin ro'yxatdan o'tgan)
+
+
+@router.message(F.chat.type == ChatType.PRIVATE)
+async def private_any(m: Message):
+    if not m.from_user or is_admin(m.from_user):
+        return
+    s = active_session()
+    if not s:
+        upsert_user(m.from_user)
+        await m.answer(
+            "Hozir speaking boshlanmagan. Boshlanganda kanalda e'lon qilinadi 📢",
+            reply_markup=channel_kb(),
+        )
+        return
+    if record_activity(s["id"], m.from_user, "bot"):
+        await m.answer("✅ Yozganingiz qabul qilindi, siz tasodifiy tanlov ro'yxatidasiz.")
+
+
+@router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def discussion_any(m: Message):
+    if m.chat.id != STATE["discussion_id"]:
+        return
+    u = m.from_user
+    if not u or u.is_bot or u.id in SERVICE_IDS or m.sender_chat or is_admin(u):
+        return
+    s = active_session()
+    if s:
+        record_activity(s["id"], u, "comment")
+
+
+# ------------------------------------------------------------------------ ishga tushirish
+
+
+async def setup(bot: Bot) -> None:
+    me = await bot.get_me()
+    STATE["bot_username"] = me.username
+    chat_id = os.getenv("DISCUSSION_CHAT_ID")
+    if chat_id:
+        STATE["discussion_id"] = int(chat_id)
+    elif os.getenv("CHANNEL_ID"):
+        try:
+            STATE["discussion_id"] = (await bot.get_chat(os.getenv("CHANNEL_ID"))).linked_chat_id
+        except Exception as e:  # noqa: BLE001
+            log.warning("Muhokama guruhini aniqlab bo'lmadi: %s", e)
+    log.info("Bot @%s | muhokama guruhi: %s | adminlar: %s", me.username, STATE["discussion_id"], admin_ids())
+
+    await bot.set_my_commands(USER_CMDS)
+    for aid in admin_ids():
+        await apply_commands(bot, aid, True, aid in super_ids())
+
+
+async def run_webhook(bot: Bot, dp: Dispatcher, base_url: str) -> None:
+    """Render uchun: Telegram yangilanishlarni HTTPS orqali yuboradi. '/' - UptimeRobot uchun."""
+    import hashlib
+
+    from aiohttp import web
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    secret = os.getenv("WEBHOOK_SECRET") or hashlib.sha256(bot.token.encode()).hexdigest()[:48]
+    app = web.Application()
+    app.router.add_get("/", lambda _r: web.Response(text="ok"))
+    SimpleRequestHandler(dp, bot, secret_token=secret).register(app, path="/webhook")
+    setup_application(app, dp, bot=bot)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+    await bot.set_webhook(
+        base_url.rstrip("/") + "/webhook", secret_token=secret, allowed_updates=ALLOWED_UPDATES
+    )
+    log.info("Webhook rejimi: %s/webhook", base_url.rstrip("/"))
+    await asyncio.Event().wait()
+
+
+ALLOWED_UPDATES = ["message", "callback_query"]
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise SystemExit("BOT_TOKEN topilmadi (.env faylga yozing).")
+    init_db()
+    log.info("Baza: %s", "Postgres (DATABASE_URL)" if db.pg else f"SQLite ({db.path})")
+    bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
+    await setup(bot)
+    base_url = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if base_url:
+        await run_webhook(bot, dp, base_url)
+    else:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
