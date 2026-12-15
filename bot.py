@@ -318,12 +318,12 @@ async def start_flow(m: Message) -> str:
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def cmd_start(m: Message):
-    await m.answer(await start_flow(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+    await m.answer(await start_flow(m))
 
 
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
 async def cmd_info(m: Message):
-    await m.answer(await start_flow(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+    await m.answer(await start_flow(m))
 
 
 @router.message(Command("ism"), F.chat.type == ChatType.PRIVATE)
@@ -663,8 +663,7 @@ async def private_any(m: Message):
     upsert_user(m.from_user)
     if not s:
         await m.answer(
-            "Hozir speaking boshlanmagan. Boshlanganda kanalda e'lon qilinadi 📢",
-            reply_markup=channel_kb(),
+            "Hozir speaking boshlanmagan. Boshlanganda kanalda e'lon qilinadi 📢"
         )
         return
     row = activity_row(s["id"], m.from_user.id)
