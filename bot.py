@@ -117,6 +117,10 @@ class Database:
         for stmt in SCHEMA.format(**kinds).split(";"):
             if stmt.strip():
                 self.execute(stmt)
+        try:  # raund ichida foydalanuvchi o'zi kiritgan ism
+            self.execute("ALTER TABLE activity ADD COLUMN " + ("IF NOT EXISTS " if self.pg else "") + "display_name TEXT")
+        except Exception:  # noqa: BLE001  (SQLite: ustun allaqachon bor)
+            pass
         self.commit()
 
     def _connect(self) -> None:
@@ -193,9 +197,18 @@ def record_activity(session_id: int, user: User, source: str) -> bool:
     return cur.rowcount > 0
 
 
+def activity_row(session_id: int, user_id: int):
+    return db.execute("SELECT * FROM activity WHERE session_id=? AND user_id=?", (session_id, user_id)).fetchone()
+
+
+def set_display_name(session_id: int, user_id: int, name: str) -> None:
+    db.execute("UPDATE activity SET display_name=? WHERE session_id=? AND user_id=?", (name, session_id, user_id))
+    db.commit()
+
+
 def participants(session_id: int):
     return db.execute(
-        """SELECT u.user_id, u.full_name, u.username, a.source,
+        """SELECT u.user_id, COALESCE(a.display_name, u.full_name) AS full_name, u.username, a.source,
                   EXISTS(SELECT 1 FROM picks p WHERE p.session_id=a.session_id AND p.user_id=a.user_id) AS picked
            FROM activity a JOIN users u ON u.user_id=a.user_id
            WHERE a.session_id=? ORDER BY a.ts""",
@@ -243,11 +256,11 @@ def channel_kb() -> InlineKeyboardMarkup:
 
 HELP_USER = (
     "📖 <b>Qo'llanma</b>\n\n"
-    "• /start - ro'yxatdan o'tish va kanal linki\n"
-    "• /info_passer - ma'lumotlaringizni yangilash\n"
+    "• /start - ro'yxatdan o'tish (ismingizni kiritasiz)\n"
+    "• /ism - ismni o'zgartirish\n"
     "• /help - yordam\n\n"
-    "🎙 Speaking boshlanganda kanaldagi post ostiga izoh yozing yoki shu botga yozing - "
-    "shunda siz tasodifiy tanlovda ishtirok etasiz."
+    "🎙 Speaking e'lon qilinganda /start bosib ismingizni kiriting - ismingiz tasodifiy tanlov qopchasiga tushadi. "
+    "Kanal posti ostiga izoh yozganlar ham ro'yxatga tushadi."
 )
 HELP_ADMIN = (
     "\n\n🛠 <b>Admin buyruqlari</b>\n"
@@ -275,30 +288,77 @@ async def cmd_id(m: Message):
     await m.answer(f"👤 Sizning ID: <code>{m.from_user.id}</code>\n💬 Chat ID: <code>{m.chat.id}</code>")
 
 
-async def register(m: Message) -> str:
-    upsert_user(m.from_user)
-    text = (
-        f"👋 Salom, <b>{html.escape(m.from_user.full_name)}</b>!\n\n"
-        "📝 <b>Ro'yxatdan o'tish uchun:</b>\n"
-        f"1️⃣ Kanalga o'ting: {channel_link()}\n"
-        "2️⃣ Speaking e'loni (post) ostiga <b>ismingiz va hozirgi speaking darajangizni</b> izohda yozing.\n\n"
-        "Izoh yozganlar orasidan tasodifiy ishtirokchi tanlanadi 🎲"
+PENDING_NAME: set[int] = set()  # ism kiritishi kutilayotgan foydalanuvchilar
+
+
+def name_prompt(change: bool = False) -> str:
+    head = "✏️ Yangi ismingizni yozib yuboring." if change else (
+        "📝 <b>Ro'yxatdan o'tish uchun ism va familiyangizni yozib yuboring.</b>"
     )
+    return head + "\nMasalan: <i>Aziz Karimov</i>\n\nIsmingiz tasodifiy tanlov qopchasiga tashlanadi 🎲"
+
+
+async def start_flow(m: Message) -> str:
+    u = m.from_user
+    upsert_user(u)
+    if is_admin(u):
+        return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
     s = active_session()
-    if s and not is_admin(m.from_user):
-        record_activity(s["id"], m.from_user, "bot")
-        text += "\n\n🎙 Hozir speaking boshlangan - siz ishtirokchilar ro'yxatidasiz."
-    return text
+    if not s:
+        return (
+            f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n"
+            "Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda shu yerga qaytib /start bosing 📢"
+        )
+    row = activity_row(s["id"], u.id)
+    if row and row["display_name"]:
+        return f"✅ Siz ro'yxatdasiz: <b>{html.escape(row['display_name'])}</b>\n\nIsmni o'zgartirish: /ism"
+    PENDING_NAME.add(u.id)
+    return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def cmd_start(m: Message):
-    await m.answer(await register(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+    await m.answer(await start_flow(m), reply_markup=channel_kb(), disable_web_page_preview=True)
 
 
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
 async def cmd_info(m: Message):
-    await m.answer(await register(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+    await m.answer(await start_flow(m), reply_markup=channel_kb(), disable_web_page_preview=True)
+
+
+@router.message(Command("ism"), F.chat.type == ChatType.PRIVATE)
+async def cmd_name(m: Message):
+    if is_admin(m.from_user):
+        return
+    if not active_session():
+        await m.answer("Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda /start bosing 📢")
+        return
+    PENDING_NAME.add(m.from_user.id)
+    await m.answer(name_prompt(change=True))
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"),
+    F.func(lambda m: m.from_user and m.from_user.id in PENDING_NAME),
+)
+async def got_name(m: Message):
+    uid = m.from_user.id
+    name = " ".join(m.text.split())
+    if not 2 <= len(name) <= 60:
+        await m.answer("Ism 2 dan 60 gacha belgi bo'lsin. Qayta yozing ✍️")
+        return
+    PENDING_NAME.discard(uid)
+    s = active_session()
+    if not s:
+        await m.answer("Ro'yxat hozir yopilgan. Yangi speaking e'lon qilinganda /start bosing 📢")
+        return
+    record_activity(s["id"], m.from_user, "bot")
+    set_display_name(s["id"], uid, name)
+    await m.answer(
+        f"✅ <b>{html.escape(name)}</b>, siz ro'yxatga olindingiz!\n"
+        "🎲 Ismingiz tasodifiy tanlov qopchasiga tashlandi. Tanlov boshlanishini kuting.\n\n"
+        "Ismni o'zgartirish: /ism"
+    )
 
 
 @router.message(Command("help", "qollanma"))
@@ -310,6 +370,7 @@ USER_CMDS = [
     BotCommand(command="start", description="🚀 botni ishga tushirish"),
     BotCommand(command="qollanma", description="👀 qo'llanmani o'qish"),
     BotCommand(command="info_passer", description="🔰 ishtirokchi bo'lish"),
+    BotCommand(command="ism", description="✏️ ismni o'zgartirish"),
     BotCommand(command="help", description="🫴 yordam"),
 ]
 ADMIN_CMDS = USER_CMDS + [
@@ -445,9 +506,10 @@ def post_body(when: str) -> str:
 
 
 def kb(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows]
-    )
+    def button(t: str, d: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text=t, url=d[4:]) if d.startswith("URL:") else InlineKeyboardButton(text=t, callback_data=d)
+
+    return InlineKeyboardMarkup(inline_keyboard=[[button(t, d) for t, d in row] for row in rows])
 
 
 DAY_KB = kb([[("📅 Bugun", "d:bugun"), ("📅 Ertaga", "d:ertaga")], [("✍️ Boshqa kun/vaqt yozaman", "x")], [("❌ Bekor", "no")]])
@@ -465,7 +527,8 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
     channel = os.getenv("CHANNEL_ID")
     if channel:
         try:
-            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when))
+            join_kb = kb([[("📝 Botda ro'yxatdan o'tish", f"URL:https://t.me/{STATE['bot_username']}?start=r")]])
+            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when), reply_markup=join_kb)
             post_id = sent.message_id
             note = "📣 Kanalga post tashlandi."
         except Exception as e:  # noqa: BLE001
@@ -597,15 +660,19 @@ async def private_any(m: Message):
     if not m.from_user or is_admin(m.from_user):
         return
     s = active_session()
+    upsert_user(m.from_user)
     if not s:
-        upsert_user(m.from_user)
         await m.answer(
             "Hozir speaking boshlanmagan. Boshlanganda kanalda e'lon qilinadi 📢",
             reply_markup=channel_kb(),
         )
         return
-    if record_activity(s["id"], m.from_user, "bot"):
-        await m.answer("✅ Yozganingiz qabul qilindi, siz tasodifiy tanlov ro'yxatidasiz.")
+    row = activity_row(s["id"], m.from_user.id)
+    if row and row["display_name"]:
+        await m.answer(f"✅ Siz ro'yxatdasiz: <b>{html.escape(row['display_name'])}</b>\nIsmni o'zgartirish: /ism")
+        return
+    PENDING_NAME.add(m.from_user.id)
+    await m.answer(name_prompt())
 
 
 @router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
