@@ -278,9 +278,11 @@ async def cmd_id(m: Message):
 async def register(m: Message) -> str:
     upsert_user(m.from_user)
     text = (
-        f"✅ <b>{html.escape(m.from_user.full_name)}</b>, siz ro'yxatga olindingiz!\n\n"
-        f"📢 Kanalimiz: {channel_link()}\n"
-        "Speaking shu kanalda o'tadi. Boshlanganda post ostiga izoh yozing yoki shu botga yozing."
+        f"👋 Salom, <b>{html.escape(m.from_user.full_name)}</b>!\n\n"
+        "📝 <b>Ro'yxatdan o'tish uchun:</b>\n"
+        f"1️⃣ Kanalga o'ting: {channel_link()}\n"
+        "2️⃣ Speaking e'loni (post) ostiga <b>ismingiz va hozirgi speaking darajangizni</b> izohda yozing.\n\n"
+        "Izoh yozganlar orasidan tasodifiy ishtirokchi tanlanadi 🎲"
     )
     s = active_session()
     if s and not is_admin(m.from_user):
