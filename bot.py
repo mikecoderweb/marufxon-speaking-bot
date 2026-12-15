@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS activity(
     source TEXT NOT NULL,
     ts {INT} NOT NULL,
     PRIMARY KEY(session_id, user_id));
+CREATE TABLE IF NOT EXISTS waiting(
+    user_id {INT} PRIMARY KEY,
+    name TEXT NOT NULL,
+    ts {INT} NOT NULL);
 CREATE TABLE IF NOT EXISTS admins(
     user_id {INT} PRIMARY KEY,
     added_by {INT},
@@ -176,8 +180,45 @@ def start_session(post_id: int | None) -> int:
     now = int(time.time())
     db.execute("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (now,))
     row = db.execute("INSERT INTO sessions(started_at, post_id) VALUES(?,?) RETURNING id", (now, post_id)).fetchone()
+    # raunddan oldin ro'yxatdan o'tganlar yangi raundning qopchasiga tushadi
+    for w in db.execute("SELECT user_id, name FROM waiting").fetchall():
+        db.execute(
+            "INSERT INTO activity(session_id, user_id, source, ts, display_name) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+            (row["id"], w["user_id"], "bot", now, w["name"]),
+        )
+    db.execute("DELETE FROM waiting")
     db.commit()
     return row["id"]
+
+
+def waiting_count() -> int:
+    return db.execute("SELECT COUNT(*) AS n FROM waiting").fetchone()["n"]
+
+
+def find_name(user_id: int) -> str | None:
+    """Foydalanuvchining ro'yxatdagi ismi (faol raundda yoki keyingi raundni kutayotgan)."""
+    s = active_session()
+    if s:
+        r = activity_row(s["id"], user_id)
+        if r and r["display_name"]:
+            return r["display_name"]
+    w = db.execute("SELECT name FROM waiting WHERE user_id=?", (user_id,)).fetchone()
+    return w["name"] if w else None
+
+
+def save_name(user: User, name: str) -> None:
+    s = active_session()
+    if s:
+        record_activity(s["id"], user, "bot")
+        set_display_name(s["id"], user.id, name)
+    else:
+        upsert_user(user)
+        db.execute(
+            "INSERT INTO waiting(user_id, name, ts) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, ts=excluded.ts",
+            (user.id, name, int(time.time())),
+        )
+        db.commit()
 
 
 def end_session() -> bool:
@@ -316,15 +357,9 @@ async def start_flow(m: Message) -> str:
     upsert_user(u)
     if is_admin(u):
         return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
-    s = active_session()
-    if not s:
-        return (
-            f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n"
-            "Hozir ro'yxat ochiq emas. Speaking e'lon qilinganda qaytib /start bosing."
-        )
-    row = activity_row(s["id"], u.id)
-    if row and row["display_name"]:
-        return done_text(row["display_name"])
+    name = find_name(u.id)
+    if name:
+        return done_text(name)
     PENDING_NAME.add(u.id)
     return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
@@ -352,12 +387,7 @@ async def got_name(m: Message, bot: Bot):
         await m.answer("Ism 2 dan 60 gacha belgi bo'lsin. Qayta yozing ✍️")
         return
     PENDING_NAME.discard(uid)
-    s = active_session()
-    if not s:
-        await m.answer("Ro'yxat hozir yopilgan. Yangi speaking e'lon qilinganda /start bosing.")
-        return
-    record_activity(s["id"], m.from_user, "bot")
-    set_display_name(s["id"], uid, name)
+    save_name(m.from_user, name)
     await bag_animation(bot, m, name)
 
 
@@ -559,8 +589,10 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
             note = f"⚠️ Kanalga post tashlab bo'lmadi: {e}\nBot kanalda admin ekanini tekshiring."
     else:
         note = "ℹ️ CHANNEL_ID berilmagan, post tashlanmadi."
+    early = waiting_count()
     start_session(post_id)
-    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}\nEndi botda /start bosib ism kiritganlar ro'yxatga tushadi.")
+    extra = f"\n👥 Oldindan ro'yxatdan o'tganlar qopchaga solindi: {early}" if early else ""
+    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}{extra}\nBotda /start bosib ism kiritganlar ro'yxatga tushadi.")
 
 
 @router.message(Command("boshlash"))
@@ -680,16 +712,10 @@ async def cmd_stop(m: Message):
 async def private_any(m: Message):
     if not m.from_user or is_admin(m.from_user):
         return
-    s = active_session()
     upsert_user(m.from_user)
-    if not s:
-        await m.answer(
-            "Hozir speaking boshlanmagan. Boshlanganda /start bosib ro'yxatdan o'ting."
-        )
-        return
-    row = activity_row(s["id"], m.from_user.id)
-    if row and row["display_name"]:
-        await m.answer(done_text(row["display_name"]), reply_markup=channel_kb(), disable_web_page_preview=True)
+    name = find_name(m.from_user.id)
+    if name:
+        await m.answer(done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
         return
     PENDING_NAME.add(m.from_user.id)
     await m.answer(name_prompt())
