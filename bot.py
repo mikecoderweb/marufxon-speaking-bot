@@ -123,7 +123,7 @@ class Database:
         if self.pg:
             if psycopg is None:
                 raise SystemExit("DATABASE_URL berilgan, lekin psycopg o'rnatilmagan (pip install 'psycopg[binary]').")
-            self.conn = psycopg.connect(self.url, row_factory=dict_row, autocommit=True, connect_timeout=15)
+            self.conn = psycopg.connect(self.url, row_factory=dict_row, autocommit=True, connect_timeout=15, prepare_threshold=None)
         else:
             self.conn = sqlite3.connect(self.path, check_same_thread=False)
             self.conn.row_factory = sqlite3.Row
