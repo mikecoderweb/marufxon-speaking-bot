@@ -283,7 +283,24 @@ async def cmd_id(m: Message):
     await m.answer(f"👤 Sizning ID: <code>{m.from_user.id}</code>\n💬 Chat ID: <code>{m.chat.id}</code>")
 
 
-DONE_TEXT = "🎉 <b>Tabriklaymiz, {name}!</b>\nSiz ro'yxatga olindingiz.\n\n🎙 Speaking mock test kanalda bo'lib o'tadi."
+DONE_TEXT = (
+    "🎉 <b>Tabriklaymiz, {name}!</b>\n"
+    "Siz ro'yxatga olindingiz.\n\n"
+    "🎙 Speaking mock test shu kanalda bo'lib o'tadi:\n{link}"
+)
+ANIM_DELAY = float(os.getenv("ANIM_DELAY", "0.8"))
+
+
+def done_text(name: str) -> str:
+    return DONE_TEXT.format(name=html.escape(name), link=channel_link())
+
+
+def channel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Kanalga o'tish", url=channel_link())]])
+
+
+def final_markup(text: str):
+    return channel_kb() if text.startswith("🎉") else None
 PENDING_NAME: set[int] = set()  # ism kiritishi kutilayotgan foydalanuvchilar
 
 
@@ -307,26 +324,28 @@ async def start_flow(m: Message) -> str:
         )
     row = activity_row(s["id"], u.id)
     if row and row["display_name"]:
-        return DONE_TEXT.format(name=html.escape(row["display_name"]))
+        return done_text(row["display_name"])
     PENDING_NAME.add(u.id)
     return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def cmd_start(m: Message):
-    await m.answer(await start_flow(m))
+    text = await start_flow(m)
+    await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
 
 
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
 async def cmd_info(m: Message):
-    await m.answer(await start_flow(m))
+    text = await start_flow(m)
+    await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
 
 
 @router.message(
     F.chat.type == ChatType.PRIVATE, F.text, ~F.text.startswith("/"),
     F.func(lambda m: m.from_user and m.from_user.id in PENDING_NAME),
 )
-async def got_name(m: Message):
+async def got_name(m: Message, bot: Bot):
     uid = m.from_user.id
     name = " ".join(m.text.split())
     if not 2 <= len(name) <= 60:
@@ -339,7 +358,33 @@ async def got_name(m: Message):
         return
     record_activity(s["id"], m.from_user, "bot")
     set_display_name(s["id"], uid, name)
-    await m.answer(DONE_TEXT.format(name=html.escape(name)))
+    await bag_animation(bot, m, name)
+
+
+async def bag_animation(bot: Bot, m: Message, name: str) -> None:
+    """Ism qopchaga tushayotganini xabarni tahrirlab ko'rsatadi, oxirida tabrik + kanal linki."""
+    n = html.escape(name)
+    frames = [
+        f"📝 <b>{n}</b>\n\n⬇️\n🎒",
+        f"✨ <b>{n}</b> qopchaga solinmoqda...\n\n📝 ➜ 🎒",
+        f"🎲 Qopcha aralashtirilmoqda...\n\n🎒🎲🎒🎲🎒",
+        f"✅ <b>{n}</b> qopchaga tushdi! 🎒",
+    ]
+    msg = await m.answer(frames[0])
+    for f in frames[1:]:
+        await asyncio.sleep(ANIM_DELAY)
+        try:
+            await bot.edit_message_text(f, chat_id=m.chat.id, message_id=msg.message_id)
+        except Exception:  # noqa: BLE001  (tahrirlash xatosi ro'yxatga olinishga xalaqit bermasin)
+            pass
+    await asyncio.sleep(ANIM_DELAY)
+    try:
+        await bot.edit_message_text(
+            done_text(name), chat_id=m.chat.id, message_id=msg.message_id,
+            reply_markup=channel_kb(), disable_web_page_preview=True,
+        )
+    except Exception:  # noqa: BLE001
+        await m.answer(done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
 
 
 @router.message(Command("help", "qollanma"))
@@ -644,7 +689,7 @@ async def private_any(m: Message):
         return
     row = activity_row(s["id"], m.from_user.id)
     if row and row["display_name"]:
-        await m.answer(DONE_TEXT.format(name=html.escape(row["display_name"])))
+        await m.answer(done_text(row["display_name"]), reply_markup=channel_kb(), disable_web_page_preview=True)
         return
     PENDING_NAME.add(m.from_user.id)
     await m.answer(name_prompt())
