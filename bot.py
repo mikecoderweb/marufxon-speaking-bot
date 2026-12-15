@@ -327,7 +327,7 @@ async def cmd_id(m: Message):
 DONE_TEXT = (
     "🎉 <b>Tabriklaymiz, {name}!</b>\n"
     "Siz ro'yxatga olindingiz.\n\n"
-    "🎙 Speaking mock test shu kanalda bo'lib o'tadi:\n{link}"
+    "🎙 Speaking mock test shu kanalda bo'lib o'tadi, g'olib ham shu kanalda e'lon qilinadi:\n{link}"
 )
 ANIM_DELAY = float(os.getenv("ANIM_DELAY", "0.8"))
 
@@ -357,10 +357,7 @@ async def start_flow(m: Message) -> str:
     upsert_user(u)
     if is_admin(u):
         return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
-    name = find_name(u.id)
-    if name:
-        return done_text(name)
-    PENDING_NAME.add(u.id)
+    PENDING_NAME.add(u.id)  # /start har safar ismni qayta so'raydi
     return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
 
