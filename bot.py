@@ -259,8 +259,7 @@ HELP_USER = (
     "• /start - ro'yxatdan o'tish (ismingizni kiritasiz)\n"
     "• /ism - ismni o'zgartirish\n"
     "• /help - yordam\n\n"
-    "🎙 Speaking e'lon qilinganda /start bosib ismingizni kiriting - ismingiz tasodifiy tanlov qopchasiga tushadi. "
-    "Kanal posti ostiga izoh yozganlar ham ro'yxatga tushadi."
+    "🎙 Speaking e'lon qilinganda /start bosib ismingizni kiriting - ismingiz tasodifiy tanlov qopchasiga tushadi."
 )
 HELP_ADMIN = (
     "\n\n🛠 <b>Admin buyruqlari</b>\n"
@@ -501,7 +500,7 @@ def post_body(when: str) -> str:
         "📢 <b>Speaking Mock Test</b>\n\n"
         f"🗓 {html.escape(when)}\n\n"
         "🎯 Ishtirokchilar randomly tanlanadi\n\n"
-        "✍️ Ro‘yxatdan o‘tish: ismingiz va hozirgi speaking darajangizni izohda yozing."
+        f"✍️ Ro‘yxatdan o‘tish: @{STATE.get('bot_username') or 'Marufxon_randbot'} botiga kirib /start bosing va ismingizni yozing."
     )
 
 
@@ -527,8 +526,7 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
     channel = os.getenv("CHANNEL_ID")
     if channel:
         try:
-            join_kb = kb([[("📝 Botda ro'yxatdan o'tish", f"URL:https://t.me/{STATE['bot_username']}?start=r")]])
-            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when), reply_markup=join_kb)
+            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when))
             post_id = sent.message_id
             note = "📣 Kanalga post tashlandi."
         except Exception as e:  # noqa: BLE001
@@ -536,10 +534,7 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
     else:
         note = "ℹ️ CHANNEL_ID berilmagan, post tashlanmadi."
     start_session(post_id)
-    warn = ""
-    if not STATE["discussion_id"]:
-        warn = "\n⚠️ Kanalning muhokama guruhi topilmadi - izohlar hisobga olinmaydi, faqat botga yozganlar."
-    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}\nEndi yozganlar ro'yxatga tushadi.{warn}")
+    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}\nEndi botda /start bosib ism kiritganlar ro'yxatga tushadi.")
 
 
 @router.message(Command("boshlash"))
@@ -676,8 +671,7 @@ async def private_any(m: Message):
 
 @router.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
 async def discussion_any(m: Message):
-    if m.chat.id != STATE["discussion_id"]:
-        return
+    return  # ro'yxatga faqat botda /start orqali o'tiladi, izohlar hisobga olinmaydi
     u = m.from_user
     if not u or u.is_bot or u.id in SERVICE_IDS or m.sender_chat or is_admin(u):
         return
