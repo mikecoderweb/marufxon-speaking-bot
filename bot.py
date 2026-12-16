@@ -17,8 +17,10 @@ import html
 import logging
 import os
 import random
+import re
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -125,6 +127,10 @@ class Database:
             self.execute("ALTER TABLE activity ADD COLUMN " + ("IF NOT EXISTS " if self.pg else "") + "display_name TEXT")
         except Exception:  # noqa: BLE001  (SQLite: ustun allaqachon bor)
             pass
+        try:  # raund o'zi yopiladigan vaqt
+            self.execute("ALTER TABLE sessions ADD COLUMN " + ("IF NOT EXISTS ends_at BIGINT" if self.pg else "ends_at INTEGER"))
+        except Exception:  # noqa: BLE001
+            pass
         self.commit()
 
     def _connect(self) -> None:
@@ -172,14 +178,64 @@ def upsert_user(u: User) -> None:
     db.commit()
 
 
+TZ = timezone(timedelta(hours=5))  # Toshkent
+AUTO_CLOSE_HOURS = float(os.getenv("AUTO_CLOSE_HOURS", "4"))  # speaking boshlanganidan keyin
+FALLBACK_HOURS = 24  # vaqt matnini tushunib bo'lmasa
+MONTHS = ("yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sen", "okt", "noyabr", "dekabr")
+
+
+def round_ends_at(when: str, now: datetime | None = None) -> int:
+    """'bugun, 20:00' kabi matndan raund yopiladigan vaqtni (unix) hisoblaydi."""
+    now = now or datetime.now(TZ)
+    fallback = int((now + timedelta(hours=FALLBACK_HOURS)).timestamp())
+    text = when.lower()
+    tm = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)", text)
+    if not tm:
+        return fallback
+    day = now.date()
+    named = re.search(r"(\d{1,2})[\s-]*(yanvar|fevral|mart|aprel|may|iyun|iyul|avgust|sen|okt|noyabr|dekabr)", text)
+    if named:
+        try:
+            day = day.replace(month=MONTHS.index(named[2]) + 1, day=int(named[1]))
+            if day < now.date() - timedelta(days=1):
+                day = day.replace(year=day.year + 1)
+        except ValueError:
+            return fallback
+    elif "ertaga" in text:
+        day += timedelta(days=1)
+    elif "bugun" not in text:
+        return fallback
+    start = datetime(day.year, day.month, day.day, int(tm[1]), int(tm[2]), tzinfo=TZ)
+    end = start + timedelta(hours=AUTO_CLOSE_HOURS)
+    if end <= now:  # o'tib ketgan vaqt yozilgan bo'lsa ham raund darrov yopilib qolmasin
+        end = now + timedelta(hours=AUTO_CLOSE_HOURS)
+    return int(end.timestamp())
+
+
 def active_session():
-    return db.execute("SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    """Faol raund. Vaqti o'tgan raund shu yerda yopiladi."""
+    row = db.execute("SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    ends = row["ends_at"] or row["started_at"] + FALLBACK_HOURS * 3600
+    if time.time() >= ends:
+        db.execute("UPDATE sessions SET ended_at=? WHERE id=?", (ends, row["id"]))
+        db.commit()
+        return None
+    return row
 
 
-def start_session(post_id: int | None) -> int:
+def fmt_time(ts: int) -> str:
+    return datetime.fromtimestamp(ts, TZ).strftime("%d.%m %H:%M")
+
+
+def start_session(post_id: int | None, ends_at: int | None = None) -> int:
     now = int(time.time())
     db.execute("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (now,))
-    row = db.execute("INSERT INTO sessions(started_at, post_id) VALUES(?,?) RETURNING id", (now, post_id)).fetchone()
+    ends_at = ends_at or int(now + FALLBACK_HOURS * 3600)
+    row = db.execute(
+        "INSERT INTO sessions(started_at, post_id, ends_at) VALUES(?,?,?) RETURNING id", (now, post_id, ends_at)
+    ).fetchone()
     # raunddan oldin ro'yxatdan o'tganlar yangi raundning qopchasiga tushadi
     for w in db.execute("SELECT user_id, name FROM waiting").fetchall():
         db.execute(
@@ -677,11 +733,12 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
         note = "ℹ️ CHANNEL_ID berilmagan, post tashlanmadi."
     early_rows = waiting_rows()
     early = len(early_rows)
-    start_session(post_id)
-    extra = ""
+    ends_at = round_ends_at(when)
+    start_session(post_id, ends_at)
+    extra = f"\n⏱ Raund {fmt_time(ends_at)} da o'zi yopiladi."
     if early:
         sent_ok = await notify_waiting(bot, early_rows, when)
-        extra = f"\n👥 Oldindan ro'yxatdan o'tganlar qopchaga solindi: {early} (xabar yuborildi: {sent_ok})"
+        extra += f"\n👥 Oldindan ro'yxatdan o'tganlar qopchaga solindi: {early} (xabar yuborildi: {sent_ok})"
     await m.answer(
         f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}{extra}\nBotda /start bosib ism kiritganlar ro'yxatga tushadi.",
         reply_markup=kb([[("👥 Ro'yxat", "m:list"), ("🏠 Menyu", "m:menu")]]),
@@ -781,7 +838,7 @@ def list_result():
             f"🕒 <b>Oldindan ro'yxatdan o'tganlar ({len(w)})</b>\n"
             "Raund hali ochilmagan. Raund boshlanganda ular qopchaga tushadi va ularga xabar boradi.\n\n" + "\n".join(lines)
         )
-        return text, kb([start, [("🧹 Ro'yxatni tozalash", "m:clearwait")], [("🏠 Menyu", "m:menu")]])
+        return text, kb([start, [("🗑 Bittasini o'chirish", "m:kick"), ("🧹 Hammasini tozalash", "m:clearwait")], [("🏠 Menyu", "m:menu")]])
     rows = [p for p in participants(s["id"]) if p["user_id"] not in admin_ids()]
     if not rows:
         return "Hozircha hech kim yozmadi.", home
@@ -791,7 +848,35 @@ def list_result():
         for i, p in enumerate(rows, 1)
     ]
     text = f"👥 <b>Raund ishtirokchilari ({len(rows)})</b>\n✅ tanlangan · 💬 izoh · 🤖 bot\n\n" + "\n".join(lines)
-    return text, kb([[("🎰 G'olibni tanlash", "m:pick")], [("🏠 Menyu", "m:menu")]])
+    return text, kb([[("🎰 G'olibni tanlash", "m:pick")], [("🗑 Ishtirokchini o'chirish", "m:kick")], [("🏠 Menyu", "m:menu")]])
+
+
+def current_people() -> list[tuple[int, str]]:
+    """Faol raund ishtirokchilari, raund yo'q bo'lsa kutayotganlar."""
+    s = active_session()
+    if s:
+        return [(p["user_id"], p["full_name"]) for p in participants(s["id"]) if p["user_id"] not in admin_ids()]
+    return [(r["user_id"], r["name"]) for r in waiting_rows()]
+
+
+def remove_person(uid: int) -> str | None:
+    """Odamni joriy ro'yxatdan o'chiradi. Ismini qaytaradi (topilmasa None)."""
+    name = dict(current_people()).get(uid)
+    if name is None:
+        return None
+    s = active_session()
+    if s:
+        db.execute("DELETE FROM picks WHERE session_id=? AND user_id=?", (s["id"], uid))
+        db.execute("DELETE FROM activity WHERE session_id=? AND user_id=?", (s["id"], uid))
+    else:
+        db.execute("DELETE FROM waiting WHERE user_id=?", (uid,))
+    db.commit()
+    return name
+
+
+def kick_kb() -> InlineKeyboardMarkup:
+    rows = [[(f"🗑 {name[:40]}", f"m:kk:{uid}")] for uid, name in current_people()[:90]]
+    return kb(rows + [[("⬅️ Orqaga", "m:list")]])
 
 
 def stop_result():
@@ -844,7 +929,7 @@ def panel_text() -> str:
     s = active_session()
     if s:
         n = len([p for p in participants(s["id"]) if p["user_id"] not in admin_ids()])
-        state = f"🟢 Raund ochiq · ro'yxatda: <b>{n}</b>"
+        state = f"🟢 Raund ochiq · ro'yxatda: <b>{n}</b>\n⏱ O'zi yopiladi: {fmt_time(s['ends_at'] or s['started_at'] + FALLBACK_HOURS * 3600)}"
     else:
         w = waiting_count()
         state = "⚪️ Raund yo'q" + (f" · oldindan yozilganlar: <b>{w}</b>" if w else "")
@@ -875,6 +960,25 @@ async def menu_action(cb: CallbackQuery, bot: Bot, act: str) -> None:
         await respond(cb, *pick_result())
     elif act == "list":
         await respond(cb, *list_result())
+    elif act == "kick":
+        if not current_people():
+            await cb.answer("Ro'yxat bo'sh", show_alert=True)
+            return
+        await cb.message.edit_text("🗑 Kimni ro'yxatdan o'chiramiz?", reply_markup=kick_kb())
+    elif act.startswith("kk:"):
+        uid = int(act[3:])
+        name = dict(current_people()).get(uid)
+        if name is None:
+            await cb.answer("Bu odam ro'yxatda yo'q", show_alert=True)
+            return
+        await cb.message.edit_text(
+            f"<b>{html.escape(name)}</b> ro'yxatdan o'chirilsinmi? U keyin ismini qayta yozib kirishi mumkin.",
+            reply_markup=kb([[("✅ Ha, o'chirilsin", f"m:kky:{uid}"), ("❌ Yo'q", "m:kick")]]),
+        )
+    elif act.startswith("kky:"):
+        name = remove_person(int(act[4:]))
+        text = f"🗑 <b>{html.escape(name)}</b> ro'yxatdan o'chirildi." if name else "Bu odam ro'yxatda yo'q."
+        await respond(cb, text, kb([[("👥 Ro'yxat", "m:list"), ("🏠 Menyu", "m:menu")]]))
     elif act == "clearwait":
         n = waiting_count()
         if not n:
