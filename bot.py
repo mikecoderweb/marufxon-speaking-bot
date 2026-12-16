@@ -306,7 +306,8 @@ HELP_USER = (
     "🎙 Speaking e'lon qilinganda /start bosib ismingizni kiriting - ismingiz tasodifiy tanlov qopchasiga tushadi."
 )
 HELP_ADMIN = (
-    "\n\n🛠 <b>Admin buyruqlari</b>\n"
+    "\n\n🛠 <b>Admin buyruqlari</b> (hammasi /menu dagi tugmalarda ham bor)\n"
+    "• /menu - tugmali boshqaruv paneli\n"
     "• /boshlash - kun va soatni tugmalardan tanlab, kanalga rasmli post tashlash (yoki darrov: /boshlash bugun, 20:20)\n"
     "• /randomadmin - raund ishtirokchilaridan birini tanlash\n"
     "• /royxat - raund ishtirokchilari\n"
@@ -376,12 +377,19 @@ async def start_flow(m: Message) -> str:
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def cmd_start(m: Message):
+    if is_admin(m.from_user):
+        upsert_user(m.from_user)
+        await m.answer(panel_text(), reply_markup=menu_kb(m.from_user))
+        return
     text = await start_flow(m)
     await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
 
 
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
 async def cmd_info(m: Message):
+    if is_admin(m.from_user):
+        await m.answer(panel_text(), reply_markup=menu_kb(m.from_user))
+        return
     text = await start_flow(m)
     await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
 
@@ -431,7 +439,8 @@ async def bag_animation(bot: Bot, m: Message, name: str) -> None:
 
 @router.message(Command("help", "qollanma"))
 async def cmd_help(m: Message):
-    await m.answer(HELP_USER + (HELP_ADMIN if is_admin(m.from_user) else "") + (HELP_SUPER if is_super(m.from_user) else ""))
+    markup = kb([[("🛠 Boshqaruv paneli", "m:menu")]]) if is_admin(m.from_user) else None
+    await m.answer(HELP_USER + (HELP_ADMIN if is_admin(m.from_user) else "") + (HELP_SUPER if is_super(m.from_user) else ""), reply_markup=markup)
 
 
 USER_CMDS = [
@@ -441,6 +450,7 @@ USER_CMDS = [
     BotCommand(command="help", description="🫴 yordam"),
 ]
 ADMIN_CMDS = USER_CMDS + [
+    BotCommand(command="menu", description="🛠 boshqaruv paneli (tugmalar)"),
     BotCommand(command="boshlash", description="▶️ yangi raund + kanalga post"),
     BotCommand(command="randomadmin", description="🎰 tasodifiy ishtirokchi"),
     BotCommand(command="royxat", description="👥 raund ishtirokchilari"),
@@ -480,13 +490,27 @@ def resolve_target(m: Message) -> int | None:
     if r and r.from_user and not r.from_user.is_bot:
         upsert_user(r.from_user)
         return r.from_user.id
-    arg = (m.text or "").partition(" ")[2].strip().split(" ")[0]
+    return resolve_arg((m.text or "").partition(" ")[2].strip().split(" ")[0])
+
+
+def resolve_arg(arg: str) -> int | None:
     if arg.lstrip("-").isdigit():
         return int(arg)
     if arg.startswith("@") and len(arg) > 1:
         row = db.execute("SELECT user_id FROM users WHERE lower(username)=?", (arg[1:].lower(),)).fetchone()
         return row["user_id"] if row else None
     return None
+
+
+def target_from_message(m: Message) -> int | None:
+    """Tugma orqali admin tayinlashda: yo'naltirilgan (forward) xabar, ID yoki @username."""
+    origin = getattr(m, "forward_origin", None)
+    sender = getattr(origin, "sender_user", None)
+    if sender and not sender.is_bot:
+        upsert_user(sender)
+        return sender.id
+    words = (m.text or "").strip().split()
+    return resolve_arg(words[0]) if words else None
 
 
 ADMIN_USAGE = (
@@ -498,6 +522,36 @@ ADMIN_USAGE = (
 )
 
 
+async def add_admin_core(bot: Bot, actor: User, uid: int) -> str:
+    if uid in super_ids():
+        return "Bu odam allaqachon superadmin."
+    if uid in admin_ids():
+        return f"{user_label(uid)} allaqachon admin."
+    db.execute("INSERT INTO admins(user_id, added_by, added_at) VALUES(?,?,?)", (uid, actor.id, int(time.time())))
+    db.commit()
+    reached = await apply_commands(bot, uid, True)
+    if reached:
+        try:
+            await bot.send_message(uid, "🛡 Siz botda <b>admin</b> etib tayinlandingiz.\nBoshqaruv paneli: /menu")
+        except Exception:  # noqa: BLE001
+            reached = False
+    text = f"✅ {user_label(uid)} admin qilindi."
+    if not reached:
+        text += "\nℹ️ U hali botga /start bosmagan, shuning uchun xabar bormadi. /start bossa, admin paneli ochiladi."
+    return text
+
+
+async def del_admin_core(bot: Bot, uid: int) -> str:
+    if uid in super_ids():
+        return "Superadminni olib tashlab bo'lmaydi."
+    cur = db.execute("DELETE FROM admins WHERE user_id=?", (uid,))
+    db.commit()
+    if not cur.rowcount:
+        return f"{user_label(uid)} admin emas ekan."
+    await apply_commands(bot, uid, False)
+    return f"➖ {user_label(uid)} adminlikdan olindi."
+
+
 @router.message(Command("addadmin"))
 async def cmd_addadmin(m: Message, bot: Bot):
     if not is_super(m.from_user):
@@ -506,24 +560,7 @@ async def cmd_addadmin(m: Message, bot: Bot):
     if uid is None:
         await m.answer(ADMIN_USAGE.format(cmd="addadmin"))
         return
-    if uid in super_ids():
-        await m.answer("Bu odam allaqachon superadmin.")
-        return
-    if uid in admin_ids():
-        await m.answer(f"{user_label(uid)} allaqachon admin.")
-        return
-    db.execute("INSERT INTO admins(user_id, added_by, added_at) VALUES(?,?,?)", (uid, m.from_user.id, int(time.time())))
-    db.commit()
-    reached = await apply_commands(bot, uid, True)
-    if reached:
-        try:
-            await bot.send_message(uid, "🛡 Siz botda <b>admin</b> etib tayinlandingiz.\nBuyruqlar: /help")
-        except Exception:  # noqa: BLE001
-            reached = False
-    text = f"✅ {user_label(uid)} admin qilindi."
-    if not reached:
-        text += "\nℹ️ U hali botga /start bosmagan, shuning uchun xabar bormadi. /start bossa, admin buyruqlari ishlaydi."
-    await m.answer(text)
+    await m.answer(await add_admin_core(bot, m.from_user, uid), reply_markup=kb([[("🛡 Adminlar", "m:admins"), ("🏠 Menyu", "m:menu")]]))
 
 
 @router.message(Command("deladmin"))
@@ -534,27 +571,24 @@ async def cmd_deladmin(m: Message, bot: Bot):
     if uid is None:
         await m.answer(ADMIN_USAGE.format(cmd="deladmin"))
         return
-    if uid in super_ids():
-        await m.answer("Superadminni olib tashlab bo'lmaydi.")
-        return
-    cur = db.execute("DELETE FROM admins WHERE user_id=?", (uid,))
-    db.commit()
-    if not cur.rowcount:
-        await m.answer(f"{user_label(uid)} admin emas ekan.")
-        return
-    await apply_commands(bot, uid, False)
-    await m.answer(f"➖ {user_label(uid)} adminlikdan olindi.")
+    await m.answer(await del_admin_core(bot, uid), reply_markup=kb([[("🛡 Adminlar", "m:admins"), ("🏠 Menyu", "m:menu")]]))
+
+
+def admins_result(user: User | None):
+    sup = sorted(super_ids())
+    adm = sorted(admin_ids() - set(sup))
+    text = "👑 <b>Superadmin</b>\n" + "\n".join(f"• {user_label(i)}" for i in sup)
+    text += "\n\n🛡 <b>Adminlar</b>\n" + ("\n".join(f"• {user_label(i)}" for i in adm) if adm else "Hozircha yo'q")
+    rows = [[("➕ Admin qo'shish", "m:add"), ("➖ Admin olish", "m:del")]] if is_super(user) else []
+    return text, kb(rows + [[("🏠 Menyu", "m:menu")]])
 
 
 @router.message(Command("admins"))
 async def cmd_admins(m: Message):
     if not is_admin(m.from_user):
         return
-    sup = sorted(super_ids())
-    adm = sorted(admin_ids() - set(sup))
-    text = "👑 <b>Superadmin</b>\n" + "\n".join(f"• {user_label(i)}" for i in sup)
-    text += "\n\n🛡 <b>Adminlar</b>\n" + ("\n".join(f"• {user_label(i)}" for i in adm) if adm else "Hozircha yo'q")
-    await m.answer(text)
+    text, markup = admins_result(m.from_user)
+    await m.answer(text, reply_markup=markup)
 
 
 DEFAULT_WHEN = "ertaga, 20:20"
@@ -612,7 +646,10 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
     early = waiting_count()
     start_session(post_id)
     extra = f"\n👥 Oldindan ro'yxatdan o'tganlar qopchaga solindi: {early}" if early else ""
-    await m.answer(f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}{extra}\nBotda /start bosib ism kiritganlar ro'yxatga tushadi.")
+    await m.answer(
+        f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}{extra}\nBotda /start bosib ism kiritganlar ro'yxatga tushadi.",
+        reply_markup=kb([[("👥 Ro'yxat", "m:list"), ("🏠 Menyu", "m:menu")]]),
+    )
 
 
 @router.message(Command("boshlash"))
@@ -646,7 +683,7 @@ async def on_button(cb: CallbackQuery, bot: Bot):
     if data == "no":
         PENDING_TEXT.discard(uid)
         CHOSEN.pop(uid, None)
-        await cb.message.edit_text("Bekor qilindi.")
+        await cb.message.edit_text("Bekor qilindi.", reply_markup=kb([[("🏠 Menyu", "m:menu")]]))
     elif data == "back":
         PENDING_TEXT.discard(uid)
         await cb.message.edit_text("🗓 Speaking qaysi kuni bo'ladi?", reply_markup=DAY_KB)
@@ -661,6 +698,8 @@ async def on_button(cb: CallbackQuery, bot: Bot):
         await cb.message.edit_text(
             "✍️ Vaqtni yozib yuboring. Masalan:\n<code>bugun, 20:20</code>\n<code>25-dekabr, 19:00</code>"
         )
+    elif data.startswith("m:"):
+        await menu_action(cb, bot, data[2:])
     elif data == "ok":
         when = CHOSEN.pop(uid, None)
         if not when:
@@ -677,52 +716,179 @@ async def custom_when(m: Message):
     await ask_confirm(m, m.from_user.id, m.text.strip()[:100], edit=False)
 
 
-@router.message(Command("randomadmin"))
-async def cmd_random(m: Message):
-    if not is_admin(m.from_user):
-        return
+def pick_result():
     s = active_session()
     if not s:
-        await m.answer("Faol raund yo'q. Avval /boshlash buyrug'ini bering.")
-        return
+        return "Faol raund yo'q. Avval raundni boshlang.", kb([[("▶️ Raund boshlash", "m:begin")], [("🏠 Menyu", "m:menu")]])
     chosen, left, reset, total = pick_random(s["id"], admin_ids())
     if not chosen:
-        await m.answer("Hozircha hech kim yozmadi - tanlash uchun ishtirokchi yo'q.")
-        return
+        return "Hozircha hech kim yozmadi - tanlash uchun ishtirokchi yo'q.", kb([[("🏠 Menyu", "m:menu")]])
     text = f"🎰 <b>Tanlangan ishtirokchi:</b> {mention(chosen['user_id'], chosen['full_name'])}"
     if chosen["username"]:
         text += f" (@{chosen['username']})"
     text += f"\n\n👥 Ro'yxatda: {total} · tanlanmaganlar: {left}"
     if reset:
         text += "\n🔄 Hamma tanlab bo'lindi, aylana qaytadan boshlandi."
-    await m.answer(text)
+    return text, kb([[("🎰 Yana tanlash", "m:pick")], [("👥 Ro'yxat", "m:list"), ("🏠 Menyu", "m:menu")]])
 
 
-@router.message(Command("royxat"))
-async def cmd_list(m: Message):
-    if not is_admin(m.from_user):
-        return
+def list_result():
     s = active_session()
+    home = kb([[("🏠 Menyu", "m:menu")]])
     if not s:
-        await m.answer("Faol raund yo'q.")
-        return
+        return "Faol raund yo'q.", kb([[("▶️ Raund boshlash", "m:begin")], [("🏠 Menyu", "m:menu")]])
     rows = [p for p in participants(s["id"]) if p["user_id"] not in admin_ids()]
     if not rows:
-        await m.answer("Hozircha hech kim yozmadi.")
-        return
+        return "Hozircha hech kim yozmadi.", home
     lines = [
         f"{i}. {'✅' if p['picked'] else '▫️'} {html.escape(p['full_name'])} "
         f"{'💬' if p['source'] == 'comment' else '🤖'}"
         for i, p in enumerate(rows, 1)
     ]
-    await m.answer(f"👥 <b>Raund ishtirokchilari ({len(rows)})</b>\n✅ tanlangan · 💬 izoh · 🤖 bot\n\n" + "\n".join(lines))
+    text = f"👥 <b>Raund ishtirokchilari ({len(rows)})</b>\n✅ tanlangan · 💬 izoh · 🤖 bot\n\n" + "\n".join(lines)
+    return text, kb([[("🎰 G'olibni tanlash", "m:pick")], [("🏠 Menyu", "m:menu")]])
+
+
+def stop_result():
+    text = "⏹ Raund yopildi." if end_session() else "Faol raund yo'q."
+    return text, kb([[("▶️ Yangi raund", "m:begin")], [("🏠 Menyu", "m:menu")]])
+
+
+@router.message(Command("randomadmin"))
+async def cmd_random(m: Message):
+    if is_admin(m.from_user):
+        text, markup = pick_result()
+        await m.answer(text, reply_markup=markup)
+
+
+@router.message(Command("royxat"))
+async def cmd_list(m: Message):
+    if is_admin(m.from_user):
+        text, markup = list_result()
+        await m.answer(text, reply_markup=markup)
 
 
 @router.message(Command("toxtatish"))
 async def cmd_stop(m: Message):
-    if not is_admin(m.from_user):
+    if is_admin(m.from_user):
+        text, markup = stop_result()
+        await m.answer(text, reply_markup=markup)
+
+
+@router.message(Command("menu", "panel"))
+async def cmd_menu(m: Message):
+    if is_admin(m.from_user):
+        await m.answer(panel_text(), reply_markup=menu_kb(m.from_user))
+
+
+# ---- boshqaruv paneli (inline tugmalar)
+
+
+def menu_kb(user: User | None) -> InlineKeyboardMarkup:
+    rows = [
+        [("▶️ Raund boshlash", "m:begin"), ("🎰 G'olibni tanlash", "m:pick")],
+        [("👥 Ro'yxat", "m:list"), ("⏹ Raundni yopish", "m:stop")],
+        [("🛡 Adminlar", "m:admins"), ("📖 Qo'llanma", "m:help")],
+    ]
+    if is_super(user):
+        rows.append([("➕ Admin qo'shish", "m:add"), ("➖ Admin olish", "m:del")])
+    return kb(rows)
+
+
+def panel_text() -> str:
+    s = active_session()
+    if s:
+        n = len([p for p in participants(s["id"]) if p["user_id"] not in admin_ids()])
+        state = f"🟢 Raund ochiq · ro'yxatda: <b>{n}</b>"
+    else:
+        w = waiting_count()
+        state = "⚪️ Raund yo'q" + (f" · oldindan yozilganlar: <b>{w}</b>" if w else "")
+    return f"🛠 <b>Boshqaruv paneli</b>\n\n{state}\n\nKerakli tugmani bosing. Adminlar tanlov ro'yxatiga kirmaydi."
+
+
+PENDING_ADD: set[int] = set()  # admin tayinlash uchun odam kutilayotgan superadminlar
+
+
+async def respond(cb: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None) -> None:
+    """Eski xabardan tugmalarni olib, natijani yangi xabar qilib yuboradi (tarix saqlanadi)."""
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+    await cb.message.answer(text, reply_markup=markup)
+
+
+async def menu_action(cb: CallbackQuery, bot: Bot, act: str) -> None:
+    u = cb.from_user
+    PENDING_TEXT.discard(u.id)
+    PENDING_ADD.discard(u.id)
+    if act == "menu":
+        await respond(cb, panel_text(), menu_kb(u))
+    elif act == "begin":
+        await cb.message.edit_text("🗓 Speaking qaysi kuni bo'ladi?", reply_markup=DAY_KB)
+    elif act == "pick":
+        await respond(cb, *pick_result())
+    elif act == "list":
+        await respond(cb, *list_result())
+    elif act == "stop":
+        await respond(cb, *stop_result())
+    elif act == "admins":
+        await respond(cb, *admins_result(u))
+    elif act == "help":
+        await respond(cb, HELP_USER + HELP_ADMIN + (HELP_SUPER if is_super(u) else ""), kb([[("🏠 Menyu", "m:menu")]]))
+    elif act in ("add", "del", "") or act.startswith(("rm:", "rmy:")):
+        if not is_super(u):
+            await cb.answer("Faqat superadmin uchun", show_alert=True)
+            return
+        if act == "add":
+            PENDING_ADD.add(u.id)
+            await cb.message.edit_text(
+                "➕ <b>Admin tayinlash</b>\n\nOdamning <b>ID raqamini</b> yoki <b>@username</b> ini yozing, "
+                "yoki uning biror xabarini shu yerga <b>yo'naltiring</b> (forward).\n\n"
+                "ID ni odam botga /start bosib, keyin <code>/id</code> yozsa bilib oladi.",
+                reply_markup=kb([[("❌ Bekor", "m:menu")]]),
+            )
+        elif act == "del":
+            adm = sorted(admin_ids() - super_ids())
+            if not adm:
+                await cb.message.edit_text("Olinadigan admin yo'q.", reply_markup=kb([[("🏠 Menyu", "m:menu")]]))
+            else:
+                rows = [[(f"➖ {user_name(i)}", f"m:rm:{i}")] for i in adm] + [[("⬅️ Orqaga", "m:menu")]]
+                await cb.message.edit_text("➖ Kimni adminlikdan olamiz?", reply_markup=kb(rows))
+        elif act.startswith("rm:"):
+            uid = int(act[3:])
+            await cb.message.edit_text(
+                f"{user_label(uid)}ni adminlikdan olasizmi?",
+                reply_markup=kb([[("✅ Ha, olinsin", f"m:rmy:{uid}"), ("❌ Yo'q", "m:del")]]),
+            )
+        elif act.startswith("rmy:"):
+            text = await del_admin_core(bot, int(act[4:]))
+            await respond(cb, text, kb([[("🛡 Adminlar", "m:admins"), ("🏠 Menyu", "m:menu")]]))
+
+
+def user_name(uid: int) -> str:
+    row = db.execute("SELECT full_name FROM users WHERE user_id=?", (uid,)).fetchone()
+    return (row["full_name"] if row else str(uid))[:30]
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    F.func(lambda m: m.from_user and m.from_user.id in PENDING_ADD and not (m.text or "").startswith("/")),
+)
+async def add_target(m: Message, bot: Bot):
+    if not is_super(m.from_user):
+        PENDING_ADD.discard(m.from_user.id)
         return
-    await m.answer("⏹ Raund yopildi." if end_session() else "Faol raund yo'q.")
+    uid = target_from_message(m)
+    if uid is None:
+        await m.answer(
+            "Odamni topa olmadim. ID raqamini yozing, yoki uning xabarini yo'naltiring. "
+            "@username faqat u botga /start bosgan bo'lsa ishlaydi.",
+            reply_markup=kb([[("❌ Bekor", "m:menu")]]),
+        )
+        return
+    PENDING_ADD.discard(m.from_user.id)
+    await m.answer(await add_admin_core(bot, m.from_user, uid), reply_markup=kb([[("🛡 Adminlar", "m:admins"), ("🏠 Menyu", "m:menu")]]))
 
 
 # ---- faol raundda yozganlarni hisobga olish (buyruqlardan keyin ro'yxatdan o'tgan)
