@@ -180,59 +180,29 @@ def start_session(post_id: int | None) -> int:
     now = int(time.time())
     db.execute("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (now,))
     row = db.execute("INSERT INTO sessions(started_at, post_id) VALUES(?,?) RETURNING id", (now, post_id)).fetchone()
-    # raunddan oldin ro'yxatdan o'tganlar yangi raundning qopchasiga tushadi
-    for w in db.execute("SELECT user_id, name FROM waiting").fetchall():
-        db.execute(
-            "INSERT INTO activity(session_id, user_id, source, ts, display_name) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
-            (row["id"], w["user_id"], "bot", now, w["name"]),
-        )
-    db.execute("DELETE FROM waiting")
+    db.execute("DELETE FROM waiting")  # eski tizimdan qolgan oldindan yozilganlar raundga kirmaydi
     db.commit()
     return row["id"]
 
 
-def waiting_count() -> int:
-    return db.execute("SELECT COUNT(*) AS n FROM waiting").fetchone()["n"]
-
-
-def waiting_rows():
-    return db.execute("SELECT user_id, name FROM waiting ORDER BY ts").fetchall()
-
-
-def clear_waiting() -> int:
-    cur = db.execute("DELETE FROM waiting")
-    db.commit()
-    return cur.rowcount
-
-
 def find_name(user_id: int) -> str | None:
-    """Foydalanuvchining ro'yxatdagi ismi (faol raundda yoki keyingi raundni kutayotgan)."""
+    """Foydalanuvchining faol raunddagi ismi (raund yo'q bo'lsa None)."""
     s = active_session()
-    if s:
-        r = activity_row(s["id"], user_id)
-        if r and r["display_name"]:
-            return r["display_name"]
-    w = db.execute("SELECT name FROM waiting WHERE user_id=?", (user_id,)).fetchone()
-    return w["name"] if w else None
+    if not s:
+        return None
+    r = activity_row(s["id"], user_id)
+    return r["display_name"] if r and r["display_name"] else None
 
 
 def save_name(user: User, name: str) -> bool:
-    """Ismni saqlaydi. Bu raund (yoki keyingi raund) uchun allaqachon yozilgan bo'lsa, o'zgartirmaydi va False qaytaradi."""
-    if find_name(user.id):
-        return False
+    """Ismni faol raundga yozadi. Raund yo'q yoki allaqachon yozilgan bo'lsa False."""
     s = active_session()
-    if s:
-        record_activity(s["id"], user, "bot")
-        cur = db.execute(
-            "UPDATE activity SET display_name=? WHERE session_id=? AND user_id=? AND display_name IS NULL",
-            (name, s["id"], user.id),
-        )
-        db.commit()
-        return cur.rowcount > 0
-    upsert_user(user)
+    if not s or find_name(user.id):
+        return False
+    record_activity(s["id"], user, "bot")
     cur = db.execute(
-        "INSERT INTO waiting(user_id, name, ts) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-        (user.id, name, int(time.time())),
+        "UPDATE activity SET display_name=? WHERE session_id=? AND user_id=? AND display_name IS NULL",
+        (name, s["id"], user.id),
     )
     db.commit()
     return cur.rowcount > 0
@@ -350,12 +320,20 @@ DONE_TEXT = (
 ANIM_DELAY = float(os.getenv("ANIM_DELAY", "0.8"))
 
 
-WAIT_NOTE = "\n\n🕒 Speaking vaqti hali e'lon qilinmagan. E'lon qilinganda shu yerda sizga xabar beraman."
+NO_ROUND = (
+    "👋 Salom, <b>{name}</b>!\n\n"
+    "🕒 Hozircha speaking e'lon qilinmagan.\n\n"
+    "🎙 Speaking mock test kanalda bo'lib o'tadi. Kanalda post chiqqach, postdagi "
+    "<b>\"Ro'yxatdan o'tish\"</b> tugmasini bosing va shu yerda ismingizni yozing."
+)
+
+
+def no_round_text(user: User) -> str:
+    return NO_ROUND.format(name=html.escape(user.full_name))
 
 
 def done_text(name: str) -> str:
-    text = DONE_TEXT.format(name=html.escape(name))
-    return text if active_session() else text + WAIT_NOTE
+    return DONE_TEXT.format(name=html.escape(name))
 
 
 def channel_kb() -> InlineKeyboardMarkup:
@@ -366,7 +344,7 @@ ALREADY = "ℹ️ Siz bu raund uchun allaqachon ro'yxatdan o'tgansiz.\n\n"
 
 
 def final_markup(text: str):
-    return channel_kb() if "Tabriklaymiz" in text else None
+    return channel_kb() if ("Tabriklaymiz" in text or "speaking e'lon qilinmagan" in text) else None
 PENDING_NAME: set[int] = set()  # ism kiritishi kutilayotgan foydalanuvchilar
 
 
@@ -382,6 +360,8 @@ async def start_flow(m: Message) -> str:
     upsert_user(u)
     if is_admin(u):
         return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
+    if not active_session():  # ism faqat faol raund uchun yig'iladi
+        return no_round_text(u)
     name = find_name(u.id)
     if name:  # bir raundga bir marta
         return ALREADY + done_text(name)
@@ -419,6 +399,9 @@ async def got_name(m: Message, bot: Bot):
         await m.answer("Ism 2 dan 60 gacha belgi bo'lsin. Qayta yozing ✍️")
         return
     PENDING_NAME.discard(uid)
+    if not active_session():  # ism kutilayotgan paytda raund yopilib qolgan bo'lsa
+        await m.answer(no_round_text(m.from_user), reply_markup=channel_kb(), disable_web_page_preview=True)
+        return
     if not save_name(m.from_user, name):
         await m.answer(ALREADY + done_text(find_name(uid) or name), reply_markup=channel_kb(), disable_web_page_preview=True)
         return
@@ -644,24 +627,6 @@ def time_kb(day: str) -> InlineKeyboardMarkup:
     return kb(rows)
 
 
-async def notify_waiting(bot: Bot, rows, when: str) -> int:
-    """Raunddan oldin yozilganlarga speaking e'lon qilinganini bildiradi. Yuborilganlar sonini qaytaradi."""
-    ok = 0
-    for r in rows:
-        text = (
-            f"📢 <b>Speaking e'lon qilindi!</b>\n🗓 {html.escape(when)}\n\n"
-            f"✅ Siz ro'yxatdasiz: <b>{html.escape(r['name'])}</b>\n"
-            "🎙 Mock test kanalda bo'lib o'tadi, g'olib ham shu kanalda e'lon qilinadi."
-        )
-        try:
-            await bot.send_message(r["user_id"], text, reply_markup=channel_kb())
-            ok += 1
-        except Exception:  # noqa: BLE001  (odam botni bloklagan bo'lishi mumkin)
-            pass
-        await asyncio.sleep(0.05)
-    return ok
-
-
 async def do_begin(bot: Bot, m: Message, when: str) -> None:
     """Yangi raund ochadi va kanalga rasmli post tashlaydi."""
     post_id, note = None, ""
@@ -675,13 +640,8 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
             note = f"⚠️ Kanalga post tashlab bo'lmadi: {e}\nBot kanalda admin ekanini tekshiring."
     else:
         note = "ℹ️ CHANNEL_ID berilmagan, post tashlanmadi."
-    early_rows = waiting_rows()
-    early = len(early_rows)
     start_session(post_id)
     extra = ""
-    if early:
-        sent_ok = await notify_waiting(bot, early_rows, when)
-        extra = f"\n👥 Oldindan ro'yxatdan o'tganlar qopchaga solindi: {early} (xabar yuborildi: {sent_ok})"
     await m.answer(
         f"▶️ Yangi raund boshlandi ({html.escape(when)}).\n{note}{extra}\nBotda /start bosib ism kiritganlar ro'yxatga tushadi.",
         reply_markup=kb([[("👥 Ro'yxat", "m:list"), ("🏠 Menyu", "m:menu")]]),
@@ -772,16 +732,7 @@ def list_result():
     s = active_session()
     home = kb([[("🏠 Menyu", "m:menu")]])
     if not s:
-        w = waiting_rows()
-        start = [("▶️ Raund boshlash", "m:begin")]
-        if not w:
-            return "Faol raund yo'q.", kb([start, [("🏠 Menyu", "m:menu")]])
-        lines = [f"{i}. {html.escape(r['name'])}" for i, r in enumerate(w, 1)]
-        text = (
-            f"🕒 <b>Oldindan ro'yxatdan o'tganlar ({len(w)})</b>\n"
-            "Raund hali ochilmagan. Raund boshlanganda ular qopchaga tushadi va ularga xabar boradi.\n\n" + "\n".join(lines)
-        )
-        return text, kb([start, [("🧹 Ro'yxatni tozalash", "m:clearwait")], [("🏠 Menyu", "m:menu")]])
+        return "Faol raund yo'q.", kb([[("▶️ Raund boshlash", "m:begin")], [("🏠 Menyu", "m:menu")]])
     rows = [p for p in participants(s["id"]) if p["user_id"] not in admin_ids()]
     if not rows:
         return "Hozircha hech kim yozmadi.", home
@@ -846,8 +797,7 @@ def panel_text() -> str:
         n = len([p for p in participants(s["id"]) if p["user_id"] not in admin_ids()])
         state = f"🟢 Raund ochiq · ro'yxatda: <b>{n}</b>"
     else:
-        w = waiting_count()
-        state = "⚪️ Raund yo'q" + (f" · oldindan yozilganlar: <b>{w}</b>" if w else "")
+        state = "⚪️ Raund yo'q (ro'yxat yopiq)"
     return f"🛠 <b>Boshqaruv paneli</b>\n\n{state}\n\nKerakli tugmani bosing. Adminlar tanlov ro'yxatiga kirmaydi."
 
 
@@ -875,18 +825,6 @@ async def menu_action(cb: CallbackQuery, bot: Bot, act: str) -> None:
         await respond(cb, *pick_result())
     elif act == "list":
         await respond(cb, *list_result())
-    elif act == "clearwait":
-        n = waiting_count()
-        if not n:
-            await cb.answer("Ro'yxat bo'sh", show_alert=True)
-            return
-        await cb.message.edit_text(
-            f"🧹 Oldindan yozilgan {n} kishining ismi o'chiriladi. Ular keyingi raundga tushmaydi. Davom etamizmi?",
-            reply_markup=kb([[("✅ Ha, tozalansin", "m:clearwaity"), ("❌ Yo'q", "m:list")]]),
-        )
-    elif act == "clearwaity":
-        n = clear_waiting()
-        await respond(cb, f"🧹 {n} ta oldindan yozilgan ism o'chirildi.", kb([[("🏠 Menyu", "m:menu")]]))
     elif act == "stop":
         await respond(cb, *stop_result())
     elif act == "admins":
@@ -956,6 +894,9 @@ async def private_any(m: Message):
     if not m.from_user or is_admin(m.from_user):
         return
     upsert_user(m.from_user)
+    if not active_session():
+        await m.answer(no_round_text(m.from_user), reply_markup=channel_kb(), disable_web_page_preview=True)
+        return
     name = find_name(m.from_user.id)
     if name:
         await m.answer(ALREADY + done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
