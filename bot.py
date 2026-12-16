@@ -334,13 +334,13 @@ async def cmd_id(m: Message):
 DONE_TEXT = (
     "🎉 <b>Tabriklaymiz, {name}!</b>\n"
     "Siz ro'yxatga olindingiz.\n\n"
-    "🎙 Speaking mock test shu kanalda bo'lib o'tadi, g'olib ham shu kanalda e'lon qilinadi:\n{link}"
+    "🎙 Speaking mock test shu kanalda bo'lib o'tadi, g'olib ham shu kanalda e'lon qilinadi."
 )
 ANIM_DELAY = float(os.getenv("ANIM_DELAY", "0.8"))
 
 
 def done_text(name: str) -> str:
-    return DONE_TEXT.format(name=html.escape(name), link=channel_link())
+    return DONE_TEXT.format(name=html.escape(name))
 
 
 def channel_kb() -> InlineKeyboardMarkup:
