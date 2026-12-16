@@ -206,19 +206,26 @@ def find_name(user_id: int) -> str | None:
     return w["name"] if w else None
 
 
-def save_name(user: User, name: str) -> None:
+def save_name(user: User, name: str) -> bool:
+    """Ismni saqlaydi. Bu raund (yoki keyingi raund) uchun allaqachon yozilgan bo'lsa, o'zgartirmaydi va False qaytaradi."""
+    if find_name(user.id):
+        return False
     s = active_session()
     if s:
         record_activity(s["id"], user, "bot")
-        set_display_name(s["id"], user.id, name)
-    else:
-        upsert_user(user)
-        db.execute(
-            "INSERT INTO waiting(user_id, name, ts) VALUES(?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, ts=excluded.ts",
-            (user.id, name, int(time.time())),
+        cur = db.execute(
+            "UPDATE activity SET display_name=? WHERE session_id=? AND user_id=? AND display_name IS NULL",
+            (name, s["id"], user.id),
         )
         db.commit()
+        return cur.rowcount > 0
+    upsert_user(user)
+    cur = db.execute(
+        "INSERT INTO waiting(user_id, name, ts) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+        (user.id, name, int(time.time())),
+    )
+    db.commit()
+    return cur.rowcount > 0
 
 
 def end_session() -> bool:
@@ -340,8 +347,11 @@ def channel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Kanalga o'tish", url=channel_link())]])
 
 
+ALREADY = "ℹ️ Siz bu raund uchun allaqachon ro'yxatdan o'tgansiz.\n\n"
+
+
 def final_markup(text: str):
-    return channel_kb() if text.startswith("🎉") else None
+    return channel_kb() if "Tabriklaymiz" in text else None
 PENDING_NAME: set[int] = set()  # ism kiritishi kutilayotgan foydalanuvchilar
 
 
@@ -357,7 +367,10 @@ async def start_flow(m: Message) -> str:
     upsert_user(u)
     if is_admin(u):
         return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
-    PENDING_NAME.add(u.id)  # /start har safar ismni qayta so'raydi
+    name = find_name(u.id)
+    if name:  # bir raundga bir marta
+        return ALREADY + done_text(name)
+    PENDING_NAME.add(u.id)
     return f"👋 Salom, <b>{html.escape(u.full_name)}</b>!\n\n" + name_prompt()
 
 
@@ -384,7 +397,9 @@ async def got_name(m: Message, bot: Bot):
         await m.answer("Ism 2 dan 60 gacha belgi bo'lsin. Qayta yozing ✍️")
         return
     PENDING_NAME.discard(uid)
-    save_name(m.from_user, name)
+    if not save_name(m.from_user, name):
+        await m.answer(ALREADY + done_text(find_name(uid) or name), reply_markup=channel_kb(), disable_web_page_preview=True)
+        return
     await bag_animation(bot, m, name)
 
 
@@ -712,7 +727,7 @@ async def private_any(m: Message):
     upsert_user(m.from_user)
     name = find_name(m.from_user.id)
     if name:
-        await m.answer(done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
+        await m.answer(ALREADY + done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
         return
     PENDING_NAME.add(m.from_user.id)
     await m.answer(name_prompt())
