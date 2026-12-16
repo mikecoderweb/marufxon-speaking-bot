@@ -563,12 +563,20 @@ PENDING_TEXT: set[int] = set()  # vaqtni qo'lda yozishi kutilayotgan adminlar
 CHOSEN: dict[int, str] = {}     # admin tanlagan vaqt (tasdiqlashgacha)
 
 
+def join_kb() -> InlineKeyboardMarkup:
+    """Kanal posti ostidagi tugma: botga olib boradi (izohga emas)."""
+    user = STATE.get("bot_username") or os.getenv("BOT_USERNAME") or "Marufxon_randbot"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="📝 Ro'yxatdan o'tish", url=f"https://t.me/{user}?start=r")]]
+    )
+
+
 def post_body(when: str) -> str:
     return (
         "📢 <b>Speaking Mock Test</b>\n\n"
         f"🗓 {html.escape(when)}\n\n"
         "🎯 Ishtirokchilar randomly tanlanadi\n\n"
-        f"✍️ Ro‘yxatdan o‘tish: @{STATE.get('bot_username') or 'Marufxon_randbot'} botiga kirib /start bosing va ismingizni yozing."
+        "✍️ Ro‘yxatdan o‘tish uchun pastdagi tugmani bosing."
     )
 
 
@@ -594,7 +602,7 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
     channel = os.getenv("CHANNEL_ID")
     if channel:
         try:
-            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when))
+            sent = await bot.send_photo(channel, FSInputFile(POST_IMAGE), caption=post_body(when), reply_markup=join_kb())
             post_id = sent.message_id
             note = "📣 Kanalga post tashlandi."
         except Exception as e:  # noqa: BLE001
