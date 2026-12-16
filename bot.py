@@ -61,7 +61,24 @@ def admin_ids() -> set[int]:
         rows = db.execute("SELECT user_id FROM admins").fetchall()
     except Exception:  # noqa: BLE001  (baza hali ochilmagan bo'lishi mumkin)
         rows = []
-    return super_ids() | {r["user_id"] for r in rows}
+    return super_ids() | manager_ids() | {r["user_id"] for r in rows}
+
+
+def manager_ids() -> set[int]:
+    """MANAGER_ID berilsa, post tashlash va raundni boshqarish faqat shu odam(lar)niki."""
+    return {int(x) for x in os.getenv("MANAGER_ID", "").replace(" ", "").split(",") if x.isdigit()}
+
+
+def can_manage(user: User | None) -> bool:
+    if not user:
+        return False
+    only = manager_ids()
+    return user.id in only if only else user.id in admin_ids()
+
+
+ONLY_MANAGER = "⛔️ Post tashlash va raundni boshqarish faqat mas'ul adminga ruxsat etilgan."
+# boshqaruvchi bo'lmagan adminga ham ochiq tugmalar (faqat ko'rish va admin tayinlash)
+VIEW_BUTTONS = ("no", "m:menu", "m:list", "m:admins", "m:help", "m:add", "m:del")
 
 
 def channel_link() -> str:
@@ -391,6 +408,7 @@ HELP_SUPER = (
 # ---------------------------------------------------------------------- handlerlar
 
 router = Router()
+router.message.filter(F.chat.type == ChatType.PRIVATE)  # guruh/kanalga bot faqat admin buyrug'i bilan post tashlaydi
 
 
 @router.message(Command("id"))
@@ -612,6 +630,8 @@ async def add_admin_core(bot: Bot, actor: User, uid: int) -> str:
 
 
 async def del_admin_core(bot: Bot, uid: int) -> str:
+    if uid in manager_ids():
+        return "Mas'ul adminni olib tashlab bo'lmaydi."
     if uid in super_ids():
         return "Superadminni olib tashlab bo'lmaydi."
     cur = db.execute("DELETE FROM admins WHERE user_id=?", (uid,))
@@ -749,6 +769,9 @@ async def do_begin(bot: Bot, m: Message, when: str) -> None:
 async def cmd_begin(m: Message, bot: Bot):
     if not is_admin(m.from_user):
         return
+    if not can_manage(m.from_user):
+        await m.answer(ONLY_MANAGER)
+        return
     when = (m.text or "").partition(" ")[2].strip()
     if when:  # /boshlash bugun, 20:20  - darrov
         await do_begin(bot, m, when)
@@ -773,6 +796,9 @@ async def on_button(cb: CallbackQuery, bot: Bot):
         await cb.answer("Faqat admin uchun", show_alert=True)
         return
     uid, data = cb.from_user.id, cb.data or ""
+    if not can_manage(cb.from_user) and not (data in VIEW_BUTTONS or data.startswith(("m:rm:", "m:rmy:"))):
+        await cb.answer(ONLY_MANAGER, show_alert=True)
+        return
     if data == "no":
         PENDING_TEXT.discard(uid)
         CHOSEN.pop(uid, None)
@@ -886,7 +912,9 @@ def stop_result():
 
 @router.message(Command("randomadmin"))
 async def cmd_random(m: Message):
-    if is_admin(m.from_user):
+    if is_admin(m.from_user) and not can_manage(m.from_user):
+        await m.answer(ONLY_MANAGER)
+    elif is_admin(m.from_user):
         text, markup = pick_result()
         await m.answer(text, reply_markup=markup)
 
@@ -900,7 +928,9 @@ async def cmd_list(m: Message):
 
 @router.message(Command("toxtatish"))
 async def cmd_stop(m: Message):
-    if is_admin(m.from_user):
+    if is_admin(m.from_user) and not can_manage(m.from_user):
+        await m.answer(ONLY_MANAGER)
+    elif is_admin(m.from_user):
         text, markup = stop_result()
         await m.answer(text, reply_markup=markup)
 
@@ -915,11 +945,14 @@ async def cmd_menu(m: Message):
 
 
 def menu_kb(user: User | None) -> InlineKeyboardMarkup:
-    rows = [
-        [("▶️ Raund boshlash", "m:begin"), ("🎰 G'olibni tanlash", "m:pick")],
-        [("👥 Ro'yxat", "m:list"), ("⏹ Raundni yopish", "m:stop")],
-        [("🛡 Adminlar", "m:admins"), ("📖 Qo'llanma", "m:help")],
-    ]
+    if can_manage(user):
+        rows = [
+            [("▶️ Raund boshlash", "m:begin"), ("🎰 G'olibni tanlash", "m:pick")],
+            [("👥 Ro'yxat", "m:list"), ("⏹ Raundni yopish", "m:stop")],
+        ]
+    else:
+        rows = [[("👥 Ro'yxat", "m:list")]]
+    rows.append([("🛡 Adminlar", "m:admins"), ("📖 Qo'llanma", "m:help")])
     if is_super(user):
         rows.append([("➕ Admin qo'shish", "m:add"), ("➖ Admin olish", "m:del")])
     return kb(rows)
