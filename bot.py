@@ -68,6 +68,11 @@ def channel_link() -> str:
     return os.getenv("CHANNEL_LINK", "https://t.me/Marufxon_Speaking")
 
 
+def sub_channel() -> str:
+    """Ro'yxatdan o'tish uchun a'zo bo'lish shart bo'lgan kanal."""
+    return os.getenv("SUB_CHANNEL", "@Marufxon_Speaking")
+
+
 STATE: dict = {"discussion_id": None, "bot_username": ""}
 
 # ------------------------------------------------------------ ma'lumotlar bazasi
@@ -379,6 +384,7 @@ HELP_ADMIN = (
     "• /royxat - raund ishtirokchilari\n"
     "• /toxtatish - raundni yopish\n"
     "• /admins - adminlar ro'yxati\n"
+    "• /users - bot foydalanuvchilari soni\n"
     "• /id - ID'ingiz va chat ID"
 )
 HELP_SUPER = (
@@ -434,8 +440,54 @@ def name_prompt() -> str:
     )
 
 
-async def start_flow(m: Message) -> str:
-    u = m.from_user
+async def is_subscribed(bot: Bot, uid: int) -> bool:
+    try:
+        mem = await bot.get_chat_member(sub_channel(), uid)
+    except Exception as e:  # noqa: BLE001  (bot kanalda admin emas va hokazo: odamni to'sib qo'ymaymiz)
+        log.warning("A'zolikni tekshirib bo'lmadi: %s", e)
+        return True
+    if mem.status in ("left", "kicked"):
+        return False
+    return getattr(mem, "is_member", True) is not False
+
+
+SUB_TEXT = (
+    "📢 <b>Ro'yxatdan o'tish uchun avval kanalimizga a'zo bo'ling.</b>\n\n"
+    "1) «Kanalga a'zo bo'lish» tugmasini bosing\n"
+    "2) A'zo bo'lgach, «✅ Tekshirish» tugmasini bosing"
+)
+
+
+def sub_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Kanalga a'zo bo'lish", url=channel_link())],
+        [InlineKeyboardButton(text="✅ Tekshirish", callback_data="sub")],
+    ])
+
+
+async def sub_gate(m: Message, bot: Bot) -> bool:
+    """True: a'zo, davom etish mumkin. False: a'zo emas, ogohlantirish yuborildi."""
+    if await is_subscribed(bot, m.from_user.id):
+        return True
+    PENDING_NAME.discard(m.from_user.id)
+    await m.answer(SUB_TEXT, reply_markup=sub_kb(), disable_web_page_preview=True)
+    return False
+
+
+@router.callback_query(F.data == "sub")
+async def on_sub_check(cb: CallbackQuery, bot: Bot):
+    if not await is_subscribed(bot, cb.from_user.id):
+        await cb.answer("Hali a'zo bo'lmagansiz. Avval kanalga a'zo bo'ling.", show_alert=True)
+        return
+    await cb.answer("✅ A'zolik tasdiqlandi")
+    if cb.message:
+        await cb.message.edit_reply_markup(reply_markup=None)
+        text = await start_flow(cb.message, cb.from_user)
+        await cb.message.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
+
+
+async def start_flow(m: Message, u: User | None = None) -> str:
+    u = u or m.from_user
     upsert_user(u)
     if is_admin(u):
         return "🛡 Siz adminsiz, tanlov ro'yxatiga kirmaysiz.\nBuyruqlar: /help"
@@ -447,19 +499,25 @@ async def start_flow(m: Message) -> str:
 
 
 @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
-async def cmd_start(m: Message):
+async def cmd_start(m: Message, bot: Bot):
     if is_admin(m.from_user):
         upsert_user(m.from_user)
         await m.answer(panel_text(), reply_markup=menu_kb(m.from_user))
+        return
+    upsert_user(m.from_user)
+    if not await sub_gate(m, bot):
         return
     text = await start_flow(m)
     await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
 
 
 @router.message(Command("info_passer"), F.chat.type == ChatType.PRIVATE)
-async def cmd_info(m: Message):
+async def cmd_info(m: Message, bot: Bot):
     if is_admin(m.from_user):
         await m.answer(panel_text(), reply_markup=menu_kb(m.from_user))
+        return
+    upsert_user(m.from_user)
+    if not await sub_gate(m, bot):
         return
     text = await start_flow(m)
     await m.answer(text, reply_markup=final_markup(text), disable_web_page_preview=True)
@@ -471,6 +529,8 @@ async def cmd_info(m: Message):
 )
 async def got_name(m: Message, bot: Bot):
     uid = m.from_user.id
+    if not await sub_gate(m, bot):
+        return
     name = " ".join(m.text.split())
     if not 2 <= len(name) <= 60:
         await m.answer("Ism 2 dan 60 gacha belgi bo'lsin. Qayta yozing ✍️")
@@ -526,6 +586,7 @@ ADMIN_CMDS = USER_CMDS + [
     BotCommand(command="randomadmin", description="🎰 tasodifiy ishtirokchi"),
     BotCommand(command="royxat", description="👥 raund ishtirokchilari"),
     BotCommand(command="toxtatish", description="⏹ raundni yopish"),
+    BotCommand(command="users", description="📊 bot foydalanuvchilari soni"),
     BotCommand(command="admins", description="🛡 adminlar ro'yxati"),
 ]
 SUPER_CMDS = ADMIN_CMDS + [
@@ -906,6 +967,26 @@ async def cmd_stop(m: Message):
         await m.answer(text, reply_markup=markup)
 
 
+def users_result():
+    ids = admin_ids()
+    total = [r for r in db.execute("SELECT user_id FROM users").fetchall() if r["user_id"] not in ids]
+    s = active_session()
+    inround = len([p for p in participants(s["id"]) if p["user_id"] not in ids]) if s else 0
+    text = (
+        "📊 <b>Bot foydalanuvchilari</b>\n\n"
+        f"👤 Jami (/start bosganlar): <b>{len(total)}</b>\n"
+        f"🟢 Joriy raundda: <b>{inround}</b>\n"
+        f"🕒 Oldindan yozilganlar: <b>{waiting_count()}</b>"
+    )
+    return text, kb([[("🏠 Menyu", "m:menu")]])
+
+
+@router.message(Command("users", "foydalanuvchilar"))
+async def cmd_users(m: Message):
+    if is_admin(m.from_user):
+        await m.answer(users_result()[0])
+
+
 @router.message(Command("menu", "panel"))
 async def cmd_menu(m: Message):
     if is_admin(m.from_user):
@@ -919,7 +1000,8 @@ def menu_kb(user: User | None) -> InlineKeyboardMarkup:
     rows = [
         [("▶️ Raund boshlash", "m:begin"), ("🎰 G'olibni tanlash", "m:pick")],
         [("👥 Ro'yxat", "m:list"), ("⏹ Raundni yopish", "m:stop")],
-        [("🛡 Adminlar", "m:admins"), ("📖 Qo'llanma", "m:help")],
+        [("🛡 Adminlar", "m:admins"), ("📊 Foydalanuvchilar", "m:users")],
+        [("📖 Qo'llanma", "m:help")],
     ]
     if is_super(user):
         rows.append([("➕ Admin qo'shish", "m:add"), ("➖ Admin olish", "m:del")])
@@ -961,6 +1043,8 @@ async def menu_action(cb: CallbackQuery, bot: Bot, act: str) -> None:
         await respond(cb, *pick_result())
     elif act == "list":
         await respond(cb, *list_result())
+    elif act == "users":
+        await respond(cb, *users_result())
     elif act == "kick":
         if not current_people():
             await cb.answer("Ro'yxat bo'sh", show_alert=True)
@@ -1057,10 +1141,12 @@ async def add_target(m: Message, bot: Bot):
 
 
 @router.message(F.chat.type == ChatType.PRIVATE)
-async def private_any(m: Message):
+async def private_any(m: Message, bot: Bot):
     if not m.from_user or is_admin(m.from_user):
         return
     upsert_user(m.from_user)
+    if not await sub_gate(m, bot):
+        return
     name = find_name(m.from_user.id)
     if name:
         await m.answer(ALREADY + done_text(name), reply_markup=channel_kb(), disable_web_page_preview=True)
